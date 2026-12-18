@@ -1,59 +1,47 @@
 import React, { useEffect, useRef } from 'react';
-import Lenis from 'lenis';
 import { useApp } from '../context/AppContext';
 
 /**
- * Silky-smooth locally bundled Lenis inertia scroll engine + zero-re-render
- * GPU scroll progress bar. Works 100% offline/on slow connections, respects
- * prefers-reduced-motion, and resets cleanly on page transitions.
+ * Hardware-compositor native scroll progress bar.
+ * Uses native browser scrolling (off-main-thread compositor) instead of JS
+ * wheel hijacking so scrolling stays locked at 60-120fps across desktop & mobile.
  */
 export const SmoothScroll: React.FC = () => {
   const { route } = useApp();
-  const lenisRef = useRef<Lenis | null>(null);
   const progressBarRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    const prefersReduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReduced) return;
-
-    const lenis = new Lenis({
-      lerp: 0.085,
-      wheelMultiplier: 0.92,
-      smoothWheel: true,
-      syncTouch: false,
-      autoRaf: false,
-    });
-
-    lenisRef.current = lenis;
-
-    lenis.on('scroll', ({ progress }: { progress: number }) => {
-      if (progressBarRef.current) {
-        const clamped = Math.max(0, Math.min(1, progress || 0));
-        progressBarRef.current.style.transform = `scaleX(${clamped.toFixed(4)})`;
-      }
-    });
-
     let rafId = 0;
-    const raf = (time: number) => {
-      lenis.raf(time);
-      rafId = requestAnimationFrame(raf);
+
+    const updateProgress = () => {
+      rafId = 0;
+      const doc = document.documentElement;
+      const maxScroll = Math.max(1, doc.scrollHeight - window.innerHeight);
+      const progress = Math.max(0, Math.min(1, window.scrollY / maxScroll));
+      if (progressBarRef.current) {
+        progressBarRef.current.style.transform = `scaleX(${progress.toFixed(4)})`;
+      }
     };
-    rafId = requestAnimationFrame(raf);
+
+    const onScroll = () => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(updateProgress);
+      }
+    };
+
+    updateProgress();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
 
     return () => {
-      cancelAnimationFrame(rafId);
-      lenis.destroy();
-      lenisRef.current = null;
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
+      if (rafId) cancelAnimationFrame(rafId);
     };
   }, []);
 
-  // Reset scroll cleanly on route change without fighting page transitions
   useEffect(() => {
-    if (lenisRef.current) {
-      lenisRef.current.scrollTo(0, { immediate: true });
-    } else {
-      window.scrollTo(0, 0);
-    }
+    window.scrollTo({ top: 0, behavior: 'auto' });
     if (progressBarRef.current) {
       progressBarRef.current.style.transform = 'scaleX(0)';
     }

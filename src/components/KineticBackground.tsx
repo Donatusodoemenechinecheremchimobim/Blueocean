@@ -3,54 +3,59 @@ import React from 'react';
 const BG_OCEAN_PHOTO = '/src/assets/images/hero_oceanic_architecture_1795099364980.jpg';
 
 /**
- * Full-bleed Photographic Oceanic Architecture + 3D Kinetic Background:
- * Replaces flat white backgrounds with a luminous, subtly breathing architectural
- * oceanic photograph veiled for crisp WCAG AA readability in both Daylight and
- * Deep Ocean themes—giving every frosted glassmorphism card authentic depth
- * and light refraction while staying locked at 60fps.
+ * Full-bleed Architectural Oceanic Background:
+ * Static GPU-promoted backdrop layer (zero per-frame animation behind frosted
+ * glass cards) so scrolling and transitions remain silky-smooth at 60-120fps.
  */
 export const KineticBackground: React.FC = () => {
   return (
     <div
       className="fixed inset-0 -z-10 overflow-hidden pointer-events-none select-none"
+      style={{ transform: 'translateZ(0)', contain: 'strict' }}
       aria-hidden="true"
     >
-      {/* Slowly Breathing Full-Bleed Architectural Oceanic Background Photograph */}
+      {/* Architectural Oceanic Background Photograph */}
       <img
         src={BG_OCEAN_PHOTO}
         alt=""
         decoding="async"
         referrerPolicy="no-referrer"
-        className="absolute inset-0 w-full h-full object-cover animate-bg-breath opacity-45 dark:opacity-35"
+        className="absolute inset-0 w-full h-full object-cover opacity-40 dark:opacity-30 scale-[1.03]"
       />
 
-      {/* Luminous Titanium-Oceanic Atmospheric Veil (keeps Daylight trustworthy & readable, Deep Ocean rich) */}
-      <div className="absolute inset-0 bg-gradient-to-br from-[#EDF4FB]/82 via-[#E2EDF8]/72 to-[#D4E4F4]/78 dark:from-[#041224]/86 dark:via-[#071D38]/78 dark:to-[#0A274A]/84 transition-colors duration-500" />
+      {/* Luminous Oceanic Atmospheric Veil */}
+      <div className="absolute inset-0 bg-gradient-to-br from-[#EDF4FB]/84 via-[#E2EDF8]/76 to-[#D4E4F4]/80 dark:from-[#041224]/88 dark:via-[#071D38]/82 dark:to-[#0A274A]/86 transition-colors duration-300" />
 
-      {/* Subtle Oceanic Blue & Dark Crimson Depth Pools */}
+      {/* Subtle Oceanic Blue & Crimson Depth Pools */}
       <div
-        className="absolute -top-28 -left-24 w-[65vw] max-w-[820px] h-[65vw] max-h-[820px] rounded-full opacity-80 dark:opacity-60"
+        className="absolute -top-28 -left-24 w-[65vw] max-w-[820px] h-[65vw] max-h-[820px] rounded-full opacity-75 dark:opacity-55"
         style={{
           background:
-            'radial-gradient(circle, rgba(14,114,182,0.22) 0%, rgba(164,198,230,0.12) 48%, transparent 72%)',
+            'radial-gradient(circle, rgba(14,114,182,0.20) 0%, rgba(164,198,230,0.10) 48%, transparent 72%)',
         }}
       />
       <div
-        className="absolute top-[18%] -right-24 w-[52vw] max-w-[660px] h-[52vw] max-h-[660px] rounded-full opacity-75 dark:opacity-55"
+        className="absolute top-[18%] -right-24 w-[52vw] max-w-[660px] h-[52vw] max-h-[660px] rounded-full opacity-70 dark:opacity-50"
         style={{
           background:
-            'radial-gradient(circle, rgba(146,27,45,0.12) 0%, rgba(10,92,153,0.08) 45%, transparent 70%)',
+            'radial-gradient(circle, rgba(146,27,45,0.11) 0%, rgba(10,92,153,0.07) 45%, transparent 70%)',
         }}
       />
 
-      {/* 3D Perspective Floating Titanium Glass Planes (Pure GPU Compositor) */}
-      <div className="absolute -top-20 -right-24 w-[480px] h-[480px] rounded-[46px] border border-white/55 dark:border-white/14 bg-gradient-to-br from-white/35 via-[#C4DCF2]/20 to-transparent dark:from-[#124B7C]/25 dark:via-[#0A2B52]/15 dark:to-transparent animate-drift-plane-a" />
+      {/* Architectural Glass Accent Planes (Static for zero backdrop-blur repaint overhead) */}
+      <div
+        className="hidden md:block absolute -top-20 -right-24 w-[460px] h-[460px] rounded-[46px] border border-white/50 dark:border-white/12 bg-gradient-to-br from-white/30 via-[#C4DCF2]/16 to-transparent dark:from-[#124B7C]/20 dark:via-[#0A2B52]/12 to-transparent"
+        style={{ transform: 'rotate(12deg)' }}
+      />
 
-      <div className="absolute top-[46%] -left-28 w-[420px] h-[420px] rounded-[42px] border border-[#921B2D]/16 dark:border-[#B8253A]/20 bg-gradient-to-tr from-[#0A5C99]/14 via-white/25 to-transparent dark:from-[#921B2D]/16 dark:via-[#0C3563]/20 dark:to-transparent animate-drift-plane-b" />
+      <div
+        className="hidden md:block absolute top-[46%] -left-28 w-[400px] h-[400px] rounded-[42px] border border-[#921B2D]/14 dark:border-[#B8253A]/18 bg-gradient-to-tr from-[#0A5C99]/12 via-white/20 to-transparent dark:from-[#921B2D]/14 dark:via-[#0C3563]/16 to-transparent"
+        style={{ transform: 'rotate(-14deg)' }}
+      />
 
       {/* Flowing Oceanic Wave Contour Ribbons */}
       <svg
-        className="absolute top-[22%] -left-[6%] w-[112%] h-[340px] opacity-65 dark:opacity-45 animate-wave-ribbon"
+        className="absolute top-[22%] -left-[6%] w-[112%] h-[340px] opacity-55 dark:opacity-40"
         viewBox="0 0 1440 340"
         fill="none"
         preserveAspectRatio="none"

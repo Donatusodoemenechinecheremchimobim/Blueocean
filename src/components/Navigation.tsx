@@ -472,6 +472,11 @@ export const Navigation: React.FC = () => {
                         </div>
                         <div className="min-w-0">
                           <div className="text-sm font-semibold truncate">{profile.name}</div>
+                          {profile.username && (
+                            <div className="text-[11px] font-mono text-[#0A5C99] dark:text-[#78C7F6] truncate">
+                              @{profile.username}
+                            </div>
+                          )}
                           <div className="text-xs text-[#5C6F87] dark:text-[#96AFCB] truncate">
                             {profile.email}
                           </div>
@@ -772,8 +777,8 @@ export const Navigation: React.FC = () => {
                         <span className="absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#071D38]" />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-[11px] text-emerald-300 font-medium">
-                          Signed In · {profile.tier}
+                        <div className="text-[11px] text-emerald-300 font-medium truncate">
+                          Signed In {profile.username ? `· @${profile.username}` : `· ${profile.tier}`}
                         </div>
                         <div className="font-display text-sm font-semibold truncate">
                           {profile.name}

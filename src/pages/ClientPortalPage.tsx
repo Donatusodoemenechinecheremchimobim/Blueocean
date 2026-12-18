@@ -29,9 +29,14 @@ import {
   Repeat,
   Building2,
   User,
+  MailCheck,
+  ShieldCheck,
+  AlertCircle,
+  Loader2,
+  RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { useBanking, CardFinish, BankAccount } from '../context/BankingContext';
+import { useBanking, CardFinish, BankAccount, ServerAuthUser } from '../context/BankingContext';
 import { GlassCard } from '../components/GlassCard';
 import { MetalCard3D } from '../components/MetalCard3D';
 import { BlueOceanLogo } from '../components/BlueOceanLogo';
@@ -92,6 +97,7 @@ export const ClientPortalPage: React.FC = () => {
   const { t, locale, setLocale, theme, setTheme, formatCurrency, formatDate, openModal, pushToast } = useApp();
   const {
     isAuthenticated,
+    hasServerSession,
     profile,
     accounts,
     transactions,
@@ -99,6 +105,12 @@ export const ClientPortalPage: React.FC = () => {
     vaults,
     alertsEnabled,
     signIn,
+    enterPortal,
+    registerAccount,
+    loginWithCredentials,
+    verifyEmailCode,
+    resendVerificationEmail,
+    refreshSessionProfile,
     signOut,
     executeTransfer,
     toggleCardSetting,
@@ -111,9 +123,37 @@ export const ClientPortalPage: React.FC = () => {
     exportTransactionsCsv,
   } = useBanking();
 
-  // Sign-in form state
-  const [loginEmail, setLoginEmail] = useState(profile.email);
-  const [loginPassword, setLoginPassword] = useState('••••••••••••');
+  // Auth mode & Sign-In form state
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPassword, setShowLoginPassword] = useState(false);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // Sign-Up form state (First Name, Surname, Email, SVNR, Password + Privacy Eye)
+  const [signupAccountType, setSignupAccountType] = useState<'personal' | 'business'>('personal');
+  const [signupBusinessName, setSignupBusinessName] = useState('');
+  const [signupFirstName, setSignupFirstName] = useState('');
+  const [signupSurname, setSignupSurname] = useState('');
+  const [signupEmail, setSignupEmail] = useState('');
+  const [signupSvnr, setSignupSvnr] = useState('');
+  const [signupPassword, setSignupPassword] = useState('');
+  const [signupConfirmPassword, setSignupConfirmPassword] = useState('');
+  const [showSignupPassword, setShowSignupPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+
+  // Post-Signup Assigned Username & Email Confirmation state
+  const [signupSuccess, setSignupSuccess] = useState<{
+    user: ServerAuthUser;
+    emailDelivery?: 'sent' | 'smtp_not_configured' | 'smtp_error';
+    verificationCodePreview?: string;
+  } | null>(null);
+  const [verificationCodeInput, setVerificationCodeInput] = useState('');
+  const [verifyLoading, setVerifyLoading] = useState(false);
+  const [resendLoading, setResendLoading] = useState(false);
+  const [verifyFeedback, setVerifyFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
+  const [copiedUsername, setCopiedUsername] = useState(false);
 
   // Portal Navigation & Interactive State
   const [activeTab, setActiveTab] = useState<PortalTab>('overview');
@@ -271,20 +311,169 @@ export const ClientPortalPage: React.FC = () => {
     );
   };
 
-  // ARCHITECTURAL GLASS VAULT CUSTOMER PORTAL SIGN-IN
+  // Password strength helper for Sign-Up
+  const passwordStrength = useMemo(() => {
+    let score = 0;
+    if (signupPassword.length >= 8) score += 1;
+    if (/[A-Za-z]/.test(signupPassword) && /[0-9]/.test(signupPassword)) score += 1;
+    if (/[^A-Za-z0-9]/.test(signupPassword) || signupPassword.length >= 12) score += 1;
+    return score; // 0..3
+  }, [signupPassword]);
+
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    if (!loginIdentifier.trim() || !loginPassword) {
+      setAuthError('Enter your assigned username, email, or SVNR and password.');
+      return;
+    }
+    setAuthLoading(true);
+    const res = await loginWithCredentials(loginIdentifier.trim(), loginPassword);
+    setAuthLoading(false);
+    if (!res.ok) {
+      setAuthError(res.error || 'Invalid login credentials.');
+      return;
+    }
+    setLoginPassword('');
+    pushToast('Welcome back to your BlueOcean Customer Portal.', 'success');
+  };
+
+  const handleSignupSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+
+    if (signupFirstName.trim().length < 2 || signupSurname.trim().length < 2) {
+      setAuthError('Please enter your first name and surname (at least 2 characters each).');
+      return;
+    }
+    if (signupAccountType === 'business' && signupBusinessName.trim().length < 2) {
+      setAuthError('Please enter your business or company name.');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(signupEmail.trim())) {
+      setAuthError('Please enter a valid email address for your confirmation mail.');
+      return;
+    }
+    const cleanSvnr = signupSvnr.replace(/[\s-]+/g, '').toUpperCase();
+    if (!/^[A-Z0-9]{8,16}$/.test(cleanSvnr)) {
+      setAuthError('Please enter a valid SVNR (8–16 digits or characters, e.g. 1234 010190).');
+      return;
+    }
+    if (signupPassword.length < 8 || !/[A-Za-z]/.test(signupPassword) || !/[0-9]/.test(signupPassword)) {
+      setAuthError('Password must be at least 8 characters and include both a letter and a number.');
+      return;
+    }
+    if (signupPassword !== signupConfirmPassword) {
+      setAuthError('Passwords do not match. Please re-enter to confirm.');
+      return;
+    }
+
+    setAuthLoading(true);
+    const res = await registerAccount({
+      firstName: signupFirstName.trim(),
+      surname: signupSurname.trim(),
+      email: signupEmail.trim().toLowerCase(),
+      svnr: signupSvnr.trim(),
+      password: signupPassword,
+      accountType: signupAccountType,
+      businessName: signupAccountType === 'business' ? signupBusinessName.trim() : undefined,
+    });
+    setAuthLoading(false);
+
+    if (!res.ok || !res.user) {
+      setAuthError(res.error || 'Could not create your account. Please check your details.');
+      return;
+    }
+
+    setSignupPassword('');
+    setSignupConfirmPassword('');
+    setVerificationCodeInput('');
+    setVerifyFeedback(null);
+    setSignupSuccess({
+      user: res.user,
+      emailDelivery: res.emailDelivery,
+      verificationCodePreview: res.verificationCodePreview,
+    });
+    pushToast(`Account created! Your assigned username is ${res.user.username}.`, 'success');
+  };
+
+  const handleVerifyCodeSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setVerifyFeedback(null);
+    if (!verificationCodeInput.trim()) {
+      setVerifyFeedback({ type: 'error', text: 'Enter the 6-digit confirmation code.' });
+      return;
+    }
+    setVerifyLoading(true);
+    const res = await verifyEmailCode(verificationCodeInput.trim());
+    setVerifyLoading(false);
+    if (!res.ok) {
+      setVerifyFeedback({ type: 'error', text: res.error || 'Invalid code.' });
+      return;
+    }
+    setVerificationCodeInput('');
+    setVerifyFeedback({ type: 'ok', text: 'Email address confirmed!' });
+    if (signupSuccess) {
+      setSignupSuccess({
+        ...signupSuccess,
+        user: { ...signupSuccess.user, emailVerified: true },
+      });
+    }
+    pushToast('Your email address has been confirmed.', 'success');
+  };
+
+  const handleResendEmail = async () => {
+    setVerifyFeedback(null);
+    setResendLoading(true);
+    const res = await resendVerificationEmail();
+    setResendLoading(false);
+    if (!res.ok) {
+      setVerifyFeedback({ type: 'error', text: res.error || 'Could not resend email.' });
+      return;
+    }
+    if (res.alreadyVerified) {
+      setVerifyFeedback({ type: 'ok', text: 'Your email is already confirmed.' });
+      return;
+    }
+    if (signupSuccess && res.verificationCodePreview) {
+      setSignupSuccess({
+        ...signupSuccess,
+        emailDelivery: res.emailDelivery,
+        verificationCodePreview: res.verificationCodePreview,
+      });
+    }
+    setVerifyFeedback({
+      type: 'ok',
+      text:
+        res.emailDelivery === 'sent'
+          ? 'A fresh confirmation email has been sent to your inbox.'
+          : res.verificationCodePreview
+            ? `New code generated: ${res.verificationCodePreview} (configure SMTP on your server to send real emails).`
+            : 'Confirmation email re-queued.',
+    });
+  };
+
+  const handleCopyUsername = (uname: string) => {
+    navigator.clipboard?.writeText(uname).catch(() => {});
+    setCopiedUsername(true);
+    pushToast(`Copied username "${uname}"`, 'info');
+    window.setTimeout(() => setCopiedUsername(false), 2000);
+  };
+
+  // ARCHITECTURAL GLASS VAULT CUSTOMER PORTAL SIGN-IN & SIGN-UP
   if (!isAuthenticated) {
     return (
       <div className="max-w-6xl mx-auto px-4 sm:px-6 pt-8 sm:pt-12 pb-16">
         <motion.div
-          initial={{ opacity: 0, y: 18 }}
+          initial={{ opacity: 0, y: 12 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
+          transition={{ duration: 0.36, ease: [0.22, 1, 0.36, 1] }}
           className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch"
         >
           {/* Left Deep Oceanic Vault Identity Panel */}
           <GlassCard
             variant="oceanic"
-            className="lg:col-span-6 p-7 sm:p-9 flex flex-col justify-between gap-8"
+            className="lg:col-span-5 p-7 sm:p-9 flex flex-col justify-between gap-8"
           >
             <div className="space-y-4">
               <div className="flex items-center gap-3">
@@ -294,7 +483,7 @@ export const ClientPortalPage: React.FC = () => {
                     BlueOcean
                   </div>
                   <div className="text-[11px] font-mono text-[#8FD1FA]">
-                    {t.nav.portal} · Protected Sign-In
+                    {t.nav.portal} · Protected Access
                   </div>
                 </div>
               </div>
@@ -303,10 +492,14 @@ export const ClientPortalPage: React.FC = () => {
                 className="font-display text-2xl sm:text-3xl font-semibold text-white leading-tight pt-1"
                 style={{ textWrap: 'balance' }}
               >
-                {t.portal.loginTitle}
+                {authMode === 'signup'
+                  ? 'Open Your Personal or Business Account'
+                  : t.portal.loginTitle}
               </h1>
               <p className="text-sm text-[#C3DAEE] leading-relaxed">
-                {t.portal.loginSubtitle}
+                {authMode === 'signup'
+                  ? 'Register with your full legal name, email, and SVNR. We assign your unique banking username and send a confirmation email immediately.'
+                  : t.portal.loginSubtitle}
               </p>
             </div>
 
@@ -314,7 +507,11 @@ export const ClientPortalPage: React.FC = () => {
               <MetalCard3D
                 finish="titanium"
                 title="BlueOcean Virtual Credit"
-                holder={profile.name.toUpperCase()}
+                holder={
+                  signupFirstName || signupSurname
+                    ? `${signupFirstName} ${signupSurname}`.trim().toUpperCase()
+                    : profile.name.toUpperCase()
+                }
                 maskedNumber="4532  ••••  ••••  4821"
                 network="VIRTUAL CREDIT"
                 compact
@@ -323,88 +520,549 @@ export const ClientPortalPage: React.FC = () => {
 
             <div className="grid grid-cols-2 gap-3 pt-2 border-t border-white/14 text-xs text-[#CFE2F4]">
               <div className="flex items-start gap-2">
-                <Building2 className="w-4 h-4 text-[#7AC8F8] shrink-0 mt-0.5" />
-                <span>Manage both Personal &amp; Business Accounts in one place</span>
+                <ShieldCheck className="w-4 h-4 text-[#7AC8F8] shrink-0 mt-0.5" />
+                <span>SVNR verified signup &amp; auto-assigned banking username</span>
               </div>
               <div className="flex items-start gap-2">
-                <Globe2 className="w-4 h-4 text-[#7AC8F8] shrink-0 mt-0.5" />
-                <span>Receive client payments &amp; pay 20+ U.S. subscriptions</span>
+                <MailCheck className="w-4 h-4 text-[#7AC8F8] shrink-0 mt-0.5" />
+                <span>Instant confirmation email with verification link &amp; code</span>
               </div>
             </div>
           </GlassCard>
 
-          {/* Right Frosted Glass Sign-In Form */}
-          <GlassCard className="lg:col-span-6 p-7 sm:p-10 flex flex-col justify-center space-y-6">
-            <div className="space-y-1.5">
-              <div className="text-xs font-mono font-medium text-[#0A5C99] dark:text-[#78C7F6]">
-                {t.nav.portal}
+          {/* Right Frosted Glass Sign-In / Sign-Up Card */}
+          <GlassCard className="lg:col-span-7 p-6 sm:p-9 flex flex-col justify-center space-y-5">
+            {signupSuccess ? (
+              /* POST-SIGNUP ASSIGNED USERNAME & EMAIL CONFIRMATION SCREEN */
+              <div className="space-y-5">
+                <div className="flex items-start gap-3.5">
+                  <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                    <MailCheck className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <div className="text-xs font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                      Account Registered
+                    </div>
+                    <h2 className="font-display text-2xl font-semibold text-[#0A1D37] dark:text-white mt-0.5">
+                      Welcome, {signupSuccess.user.firstName} {signupSuccess.user.surname}
+                    </h2>
+                    <p className="text-xs sm:text-sm text-[#4A607A] dark:text-[#A9BED6] mt-1">
+                      Save your assigned username below. You can sign in anytime using your username, email, or SVNR.
+                    </p>
+                  </div>
+                </div>
+
+                {/* Assigned Username Box */}
+                <div className="p-4 rounded-2xl bg-[#0A5C99]/8 dark:bg-[#0A5C99]/20 border border-[#0A5C99]/22 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-[#4A6482] dark:text-[#9EC4E6]">
+                      Your Assigned Banking Username
+                    </div>
+                    <div className="font-mono text-xl font-bold text-[#0A5C99] dark:text-[#8CD2FA] truncate mt-0.5">
+                      {signupSuccess.user.username}
+                    </div>
+                    <div className="text-[11px] font-mono text-[#5C6F87] dark:text-[#96AFCB] mt-0.5">
+                      SVNR: {signupSuccess.user.svnrMasked} · {signupSuccess.user.accountType === 'business' ? 'Business Account' : 'Personal Account'}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyUsername(signupSuccess.user.username)}
+                    className="inline-flex items-center gap-1.5 px-3.5 h-10 rounded-xl bg-white dark:bg-[#071D38] border border-[#0A2342]/12 dark:border-white/15 text-xs font-semibold text-[#0A1D37] dark:text-white hover:bg-[#EDF4FB] dark:hover:bg-white/10 shrink-0 cursor-pointer"
+                  >
+                    {copiedUsername ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>{copiedUsername ? 'Copied' : 'Copy'}</span>
+                  </button>
+                </div>
+
+                {/* Confirmation Email Status & 6-Digit Code Entry */}
+                {signupSuccess.user.emailVerified ? (
+                  <div className="p-4 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 flex items-center gap-3 text-sm text-emerald-800 dark:text-emerald-300">
+                    <Check className="w-5 h-5 shrink-0" />
+                    <span>
+                      Email <strong>{signupSuccess.user.email}</strong> is confirmed and active.
+                    </span>
+                  </div>
+                ) : (
+                  <div className="p-4 rounded-2xl bg-white/75 dark:bg-[#061830]/75 border border-[#0A2342]/12 dark:border-white/12 space-y-3.5">
+                    <div className="text-xs sm:text-sm text-[#2A4462] dark:text-[#C5DAF0] leading-relaxed">
+                      {signupSuccess.emailDelivery === 'sent' ? (
+                        <>
+                          We sent a confirmation email to{' '}
+                          <strong className="text-[#0A1D37] dark:text-white">{signupSuccess.user.email}</strong>. Click the link in your email or enter the 6-digit code below.
+                        </>
+                      ) : signupSuccess.emailDelivery === 'smtp_not_configured' ? (
+                        <>
+                          Your account is saved in the database. SMTP email delivery is not configured in this environment yet—use this confirmation code to verify now (real emails send automatically once SMTP is set in your Ubuntu <code className="font-mono">.env</code>):
+                          {signupSuccess.verificationCodePreview && (
+                            <span className="ml-2 inline-block px-2.5 py-0.5 rounded-lg bg-[#921B2D]/12 text-[#921B2D] dark:text-[#F48797] font-mono font-bold tracking-widest">
+                              {signupSuccess.verificationCodePreview}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          Your account was created, but the mail server could not deliver to{' '}
+                          <strong>{signupSuccess.user.email}</strong>. Check your SMTP settings and click Resend.
+                        </>
+                      )}
+                    </div>
+
+                    <form onSubmit={handleVerifyCodeSubmit} className="flex flex-col sm:flex-row gap-2.5">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={verificationCodeInput}
+                        onChange={(e) => setVerificationCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="6-digit code"
+                        className="flex-1 h-11 px-4 rounded-xl bg-white dark:bg-[#071D38] border border-[#0A2342]/15 dark:border-white/15 font-mono text-sm tracking-[0.25em] text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={verifyLoading}
+                        className="px-4 h-11 rounded-xl bg-[#0A5C99] hover:bg-[#0C6BB3] disabled:opacity-60 text-white text-xs sm:text-sm font-semibold whitespace-nowrap inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        {verifyLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                        <span>Confirm Email</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleResendEmail}
+                        disabled={resendLoading}
+                        className="px-3.5 h-11 rounded-xl bg-[#0A2342]/7 hover:bg-[#0A2342]/12 dark:bg-white/10 dark:hover:bg-white/16 text-[#0A1D37] dark:text-white text-xs font-medium whitespace-nowrap inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${resendLoading ? 'animate-spin' : ''}`} />
+                        <span>Resend</span>
+                      </button>
+                    </form>
+
+                    {verifyFeedback && (
+                      <div
+                        className={`text-xs font-medium ${
+                          verifyFeedback.type === 'ok'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-[#921B2D] dark:text-[#F48797]'
+                        }`}
+                      >
+                        {verifyFeedback.text}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-col sm:flex-row gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSignupSuccess(null);
+                      enterPortal();
+                    }}
+                    className="flex-1 h-12 rounded-xl bg-[#921B2D] hover:bg-[#A82236] text-white text-sm font-semibold transition-all shadow-[0_12px_28px_-8px_rgba(146,27,45,0.5)] cursor-pointer"
+                  >
+                    Enter Customer Portal →
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLoginIdentifier(signupSuccess.user.username);
+                      setSignupSuccess(null);
+                      setAuthMode('login');
+                    }}
+                    className="px-5 h-12 rounded-xl bg-[#0A2342]/7 hover:bg-[#0A2342]/12 dark:bg-white/10 dark:hover:bg-white/15 text-[#0A1D37] dark:text-white text-xs sm:text-sm font-medium cursor-pointer"
+                  >
+                    Back to Sign In
+                  </button>
+                </div>
               </div>
-              <h2 className="font-display text-2xl font-semibold text-[#0A1D37] dark:text-white">
-                {t.portal.signInCta}
-              </h2>
-              <p className="text-xs sm:text-sm text-[#4A607A] dark:text-[#A9BED6]">
-                Check your balances, send or receive money internationally, manage your cards, and grow your savings vaults.
-              </p>
-            </div>
+            ) : (
+              /* SIGN IN / CREATE ACCOUNT SWITCHER & FORMS */
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-mono font-medium text-[#0A5C99] dark:text-[#78C7F6]">
+                      {t.nav.portal}
+                    </div>
+                    <h2 className="font-display text-2xl font-semibold text-[#0A1D37] dark:text-white mt-0.5">
+                      {authMode === 'login' ? t.portal.signInCta : 'Create Banking Account'}
+                    </h2>
+                  </div>
 
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                signIn(loginEmail);
-              }}
-              className="space-y-4"
-            >
-              <div>
-                <label className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1.5">
-                  {t.portal.emailLabel}
-                </label>
-                <input
-                  type="email"
-                  value={loginEmail}
-                  onChange={(e) => setLoginEmail(e.target.value)}
-                  className="w-full h-12 px-4 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
-                  required
-                />
-              </div>
+                  {/* Mode Switcher */}
+                  <div className="inline-flex p-1 rounded-xl bg-[#0A2342]/7 dark:bg-white/10 border border-[#0A2342]/10 dark:border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode('login');
+                        setAuthError(null);
+                      }}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        authMode === 'login'
+                          ? 'bg-[#0A5C99] text-white shadow-sm'
+                          : 'text-[#39516E] dark:text-[#BDD0E4]'
+                      }`}
+                    >
+                      Sign In
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAuthMode('signup');
+                        setAuthError(null);
+                      }}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                        authMode === 'signup'
+                          ? 'bg-[#921B2D] text-white shadow-sm'
+                          : 'text-[#39516E] dark:text-[#BDD0E4]'
+                      }`}
+                    >
+                      Create Account
+                    </button>
+                  </div>
+                </div>
 
-              <div>
-                <label className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1.5">
-                  {t.portal.passwordLabel}
-                </label>
-                <input
-                  type="password"
-                  value={loginPassword}
-                  onChange={(e) => setLoginPassword(e.target.value)}
-                  className="w-full h-12 px-4 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
-                  required
-                />
-              </div>
+                {authError && (
+                  <div
+                    role="alert"
+                    className="p-3.5 rounded-xl bg-[#921B2D]/10 dark:bg-[#921B2D]/25 border border-[#921B2D]/25 text-xs sm:text-sm text-[#921B2D] dark:text-[#F89AA7] flex items-start gap-2.5"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{authError}</span>
+                  </div>
+                )}
 
-              <button
-                type="submit"
-                className="w-full h-12 rounded-xl bg-[#921B2D] hover:bg-[#A82236] active:scale-[0.99] text-white text-sm font-medium transition-all shadow-[0_12px_28px_-8px_rgba(146,27,45,0.5)] cursor-pointer"
-              >
-                {t.portal.signInCta}
-              </button>
-            </form>
+                {authMode === 'login' ? (
+                  /* SIGN IN FORM */
+                  <form onSubmit={handleLoginSubmit} className="space-y-4">
+                    <div>
+                      <label
+                        htmlFor="bo-login-id"
+                        className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1.5"
+                      >
+                        Assigned Username, Email, or SVNR
+                      </label>
+                      <input
+                        id="bo-login-id"
+                        type="text"
+                        autoComplete="username"
+                        value={loginIdentifier}
+                        onChange={(e) => setLoginIdentifier(e.target.value)}
+                        placeholder="e.g. john.doe4821 or name@email.com or SVNR"
+                        className="w-full h-12 px-4 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                        required
+                      />
+                    </div>
 
-            <div className="relative flex items-center justify-center">
-              <div className="h-px w-full bg-[#0A2342]/10 dark:bg-white/12" />
-            </div>
+                    <div>
+                      <label
+                        htmlFor="bo-login-password"
+                        className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1.5"
+                      >
+                        {t.portal.passwordLabel}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="bo-login-password"
+                          type={showLoginPassword ? 'text' : 'password'}
+                          autoComplete="current-password"
+                          value={loginPassword}
+                          onChange={(e) => setLoginPassword(e.target.value)}
+                          placeholder="Enter your password"
+                          className="w-full h-12 pl-4 pr-12 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                          required
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowLoginPassword((v) => !v)}
+                          aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                          title={showLoginPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-lg flex items-center justify-center text-[#5C6F87] dark:text-[#9AB4CF] hover:bg-[#0A2342]/6 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                        >
+                          {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
 
-            <button
-              type="button"
-              onClick={() => signIn(profile.email)}
-              className="w-full h-12 rounded-xl bg-[#0A5C99]/10 hover:bg-[#0A5C99]/18 dark:bg-white/10 dark:hover:bg-white/16 border border-[#0A5C99]/18 dark:border-white/12 text-[#0A5C99] dark:text-[#8CD2FA] text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Sparkles className="w-4 h-4" />
-              <span>{t.portal.demoQuickCta}</span>
-            </button>
+                    <button
+                      type="submit"
+                      disabled={authLoading}
+                      className="w-full h-12 rounded-xl bg-[#921B2D] hover:bg-[#A82236] disabled:opacity-60 active:scale-[0.99] text-white text-sm font-semibold transition-all shadow-[0_12px_28px_-8px_rgba(146,27,45,0.5)] inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {authLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>{t.portal.signInCta}</span>
+                    </button>
 
-            <p className="text-xs text-center text-[#5C6F87] dark:text-[#90AAC7] flex items-center justify-center gap-1.5">
-              <Lock className="w-3.5 h-3.5 shrink-0" />
-              <span>{t.portal.demoNotice}</span>
-            </p>
+                    <div className="text-center text-xs text-[#4A607A] dark:text-[#A9BED6]">
+                      New to BlueOcean?{' '}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuthMode('signup');
+                          setAuthError(null);
+                        }}
+                        className="font-semibold text-[#0A5C99] dark:text-[#78C7F6] hover:underline cursor-pointer"
+                      >
+                        Create your banking account →
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  /* SIGN UP FORM (First Name, Surname, Email, SVNR, Password + Privacy Eye) */
+                  <form onSubmit={handleSignupSubmit} className="space-y-3.5">
+                    {/* Account Type Selector */}
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setSignupAccountType('personal')}
+                        className={`flex items-center justify-center gap-2 h-10 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                          signupAccountType === 'personal'
+                            ? 'bg-[#0A5C99] text-white border-[#0A5C99]'
+                            : 'bg-white/70 dark:bg-white/6 text-[#39516E] dark:text-[#BDD0E4] border-[#0A2342]/12 dark:border-white/12'
+                        }`}
+                      >
+                        <User className="w-3.5 h-3.5" />
+                        <span>Personal Account</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSignupAccountType('business')}
+                        className={`flex items-center justify-center gap-2 h-10 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                          signupAccountType === 'business'
+                            ? 'bg-[#921B2D] text-white border-[#921B2D]'
+                            : 'bg-white/70 dark:bg-white/6 text-[#39516E] dark:text-[#BDD0E4] border-[#0A2342]/12 dark:border-white/12'
+                        }`}
+                      >
+                        <Building2 className="w-3.5 h-3.5" />
+                        <span>Business Account</span>
+                      </button>
+                    </div>
+
+                    {signupAccountType === 'business' && (
+                      <div>
+                        <label
+                          htmlFor="bo-signup-biz"
+                          className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1"
+                        >
+                          Business / Company Name
+                        </label>
+                        <input
+                          id="bo-signup-biz"
+                          type="text"
+                          value={signupBusinessName}
+                          onChange={(e) => setSignupBusinessName(e.target.value)}
+                          placeholder="e.g. Horizon Logistics LLC"
+                          className="w-full h-11 px-3.5 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                          required
+                        />
+                      </div>
+                    )}
+
+                    {/* First Name & Surname */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="bo-signup-first"
+                          className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1"
+                        >
+                          First Name
+                        </label>
+                        <input
+                          id="bo-signup-first"
+                          type="text"
+                          autoComplete="given-name"
+                          value={signupFirstName}
+                          onChange={(e) => setSignupFirstName(e.target.value)}
+                          placeholder="First name"
+                          className="w-full h-11 px-3.5 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="bo-signup-surname"
+                          className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1"
+                        >
+                          Surname
+                        </label>
+                        <input
+                          id="bo-signup-surname"
+                          type="text"
+                          autoComplete="family-name"
+                          value={signupSurname}
+                          onChange={(e) => setSignupSurname(e.target.value)}
+                          placeholder="Surname / Last name"
+                          className="w-full h-11 px-3.5 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    {/* Email & SVNR */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="bo-signup-email"
+                          className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1"
+                        >
+                          Email Address
+                        </label>
+                        <input
+                          id="bo-signup-email"
+                          type="email"
+                          autoComplete="email"
+                          value={signupEmail}
+                          onChange={(e) => setSignupEmail(e.target.value)}
+                          placeholder="you@example.com"
+                          className="w-full h-11 px-3.5 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="bo-signup-svnr"
+                          className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1"
+                        >
+                          SVNR (Social Insurance Number)
+                        </label>
+                        <input
+                          id="bo-signup-svnr"
+                          type="text"
+                          value={signupSvnr}
+                          onChange={(e) => setSignupSvnr(e.target.value)}
+                          placeholder="e.g. 1234 010190"
+                          className="w-full h-11 px-3.5 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 font-mono text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    {/* Password & Confirm Password with Privacy Eye Toggles */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label
+                          htmlFor="bo-signup-password"
+                          className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1"
+                        >
+                          Create Password
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="bo-signup-password"
+                            type={showSignupPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={signupPassword}
+                            onChange={(e) => setSignupPassword(e.target.value)}
+                            placeholder="8+ chars, letter & number"
+                            className="w-full h-11 pl-3.5 pr-11 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowSignupPassword((v) => !v)}
+                            aria-label={showSignupPassword ? 'Hide password' : 'Show password'}
+                            title={showSignupPassword ? 'Hide password' : 'Show password'}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-[#5C6F87] dark:text-[#9AB4CF] hover:bg-[#0A2342]/6 dark:hover:bg-white/10 cursor-pointer"
+                          >
+                            {showSignupPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="bo-signup-confirm"
+                          className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1"
+                        >
+                          Confirm Password
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="bo-signup-confirm"
+                            type={showConfirmPassword ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={signupConfirmPassword}
+                            onChange={(e) => setSignupConfirmPassword(e.target.value)}
+                            placeholder="Re-enter password"
+                            className="w-full h-11 pl-3.5 pr-11 rounded-xl bg-white/90 dark:bg-[#061830]/80 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                            required
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowConfirmPassword((v) => !v)}
+                            aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                            title={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-lg flex items-center justify-center text-[#5C6F87] dark:text-[#9AB4CF] hover:bg-[#0A2342]/6 dark:hover:bg-white/10 cursor-pointer"
+                          >
+                            {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Password Strength Indicator */}
+                    {signupPassword.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="grid grid-cols-3 gap-1.5 h-1.5">
+                          <div
+                            className={`rounded-full transition-colors ${
+                              passwordStrength >= 1 ? 'bg-[#921B2D]' : 'bg-[#0A2342]/10 dark:bg-white/10'
+                            }`}
+                          />
+                          <div
+                            className={`rounded-full transition-colors ${
+                              passwordStrength >= 2 ? 'bg-amber-500' : 'bg-[#0A2342]/10 dark:bg-white/10'
+                            }`}
+                          />
+                          <div
+                            className={`rounded-full transition-colors ${
+                              passwordStrength >= 3 ? 'bg-emerald-500' : 'bg-[#0A2342]/10 dark:bg-white/10'
+                            }`}
+                          />
+                        </div>
+                        <div className="text-[11px] text-[#5C6F87] dark:text-[#96AFCB]">
+                          {passwordStrength <= 1
+                            ? 'Use at least 8 characters with letters and numbers'
+                            : passwordStrength === 2
+                              ? 'Good password strength'
+                              : 'Strong password'}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="text-[11px] text-[#4A607A] dark:text-[#9BB4CE] bg-[#0A5C99]/6 dark:bg-white/6 rounded-xl px-3.5 py-2.5">
+                      Your unique banking <strong>username</strong> is assigned automatically upon registration and sent to your email with a confirmation link &amp; 6-digit code.
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={authLoading}
+                      className="w-full h-12 rounded-xl bg-[#921B2D] hover:bg-[#A82236] disabled:opacity-60 active:scale-[0.99] text-white text-sm font-semibold transition-all shadow-[0_12px_28px_-8px_rgba(146,27,45,0.5)] inline-flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {authLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>Create Account &amp; Assign Username</span>
+                    </button>
+                  </form>
+                )}
+
+                <div className="relative flex items-center justify-center">
+                  <div className="h-px w-full bg-[#0A2342]/10 dark:bg-white/12" />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => signIn()}
+                  className="w-full h-11 rounded-xl bg-[#0A5C99]/10 hover:bg-[#0A5C99]/18 dark:bg-white/10 dark:hover:bg-white/16 border border-[#0A5C99]/18 dark:border-white/12 text-[#0A5C99] dark:text-[#8CD2FA] text-xs sm:text-sm font-medium transition-colors inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  <span>{t.portal.demoQuickCta}</span>
+                </button>
+
+                <p className="text-[11px] text-center text-[#5C6F87] dark:text-[#90AAC7] flex items-center justify-center gap-1.5">
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>Protected with encrypted passwords &amp; database-backed sessions</span>
+                </p>
+              </>
+            )}
           </GlassCard>
         </motion.div>
       </div>
@@ -445,9 +1103,42 @@ export const ClientPortalPage: React.FC = () => {
               <div className="font-display text-lg font-semibold text-[#0A1D37] dark:text-white mt-0.5">
                 {profile.name}
               </div>
-              <div className="text-xs text-[#0A5C99] dark:text-[#78C7F6] mt-0.5">
+              {profile.username && (
+                <div className="mt-1 flex items-center gap-1.5 text-xs font-mono text-[#0A5C99] dark:text-[#78C7F6]">
+                  <span>@{profile.username}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopyUsername(profile.username!)}
+                    title="Copy username"
+                    className="p-1 rounded hover:bg-[#0A5C99]/10 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                  </button>
+                </div>
+              )}
+              <div className="text-xs text-[#4A6482] dark:text-[#96AFCB] mt-0.5">
                 {profile.tier}
               </div>
+              {profile.svnrMasked && (
+                <div className="text-[11px] font-mono text-[#5C6F87] dark:text-[#8CA6C3] mt-1">
+                  SVNR: {profile.svnrMasked}
+                </div>
+              )}
+              {hasServerSession && (
+                <div className="mt-2">
+                  {profile.emailVerified ? (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Email Confirmed</span>
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                      <AlertCircle className="w-3.5 h-3.5" />
+                      <span>Email Confirmation Pending</span>
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
 
             <nav className="flex lg:flex-col gap-1.5 overflow-x-auto pb-1 lg:pb-0">
@@ -486,6 +1177,77 @@ export const ClientPortalPage: React.FC = () => {
 
         {/* Portal Main Viewport */}
         <main className="lg:col-span-9 space-y-6">
+          {/* Email Confirmation Banner for Unverified Registered Users */}
+          {hasServerSession && !profile.emailVerified && (
+            <GlassCard className="p-4 sm:p-5 border border-amber-500/30 bg-amber-50/90 dark:bg-amber-950/35">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2 text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200">
+                    <MailCheck className="w-4 h-4 shrink-0" />
+                    <span>Confirm your email address ({profile.email})</span>
+                  </div>
+                  <p className="text-xs text-amber-800/90 dark:text-amber-200/80">
+                    Enter the 6-digit code from your confirmation email, click the link we sent, or request a new email.
+                  </p>
+                  {verifyFeedback && (
+                    <div
+                      className={`text-xs font-medium pt-1 ${
+                        verifyFeedback.type === 'ok'
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-[#921B2D] dark:text-[#F89AA7]'
+                      }`}
+                    >
+                      {verifyFeedback.text}
+                    </div>
+                  )}
+                </div>
+
+                <form
+                  onSubmit={handleVerifyCodeSubmit}
+                  className="flex flex-wrap items-center gap-2 shrink-0"
+                >
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={verificationCodeInput}
+                    onChange={(e) =>
+                      setVerificationCodeInput(e.target.value.replace(/\D/g, '').slice(0, 6))
+                    }
+                    placeholder="6-digit code"
+                    className="w-32 h-9 px-3 rounded-lg bg-white dark:bg-[#071D38] border border-amber-500/35 font-mono text-xs tracking-widest text-[#0A1D37] dark:text-white focus:outline-none focus:border-[#0A5C99]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={verifyLoading}
+                    className="px-3.5 h-9 rounded-lg bg-[#0A5C99] hover:bg-[#0C6BB3] text-white text-xs font-semibold cursor-pointer"
+                  >
+                    {verifyLoading ? 'Checking...' : 'Confirm'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResendEmail}
+                    disabled={resendLoading}
+                    className="px-3 h-9 rounded-lg bg-white/80 dark:bg-white/10 border border-[#0A2342]/12 dark:border-white/15 text-[#0A1D37] dark:text-white text-xs font-medium cursor-pointer"
+                  >
+                    {resendLoading ? 'Sending...' : 'Resend'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      refreshSessionProfile();
+                      pushToast('Checked email confirmation status.', 'info');
+                    }}
+                    title="Refresh status"
+                    className="w-9 h-9 rounded-lg bg-white/80 dark:bg-white/10 border border-[#0A2342]/12 dark:border-white/15 text-[#0A1D37] dark:text-white flex items-center justify-center cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </button>
+                </form>
+              </div>
+            </GlassCard>
+          )}
+
           {/* Top Liquidity Banner */}
           <div className="rounded-2xl bg-gradient-to-r from-[#071D38] via-[#0B305C] to-[#0E4479] text-white p-6 sm:p-7 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border border-white/14 shadow-xl">
             <div>

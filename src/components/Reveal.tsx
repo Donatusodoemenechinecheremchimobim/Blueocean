@@ -31,17 +31,19 @@ export const Reveal: React.FC<RevealProps> = ({
           observer.disconnect();
         }
       },
-      { rootMargin: '0px 0px -8% 0px', threshold: 0.06 }
+      { rootMargin: '0px 0px -2% 0px', threshold: 0.01 }
     );
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
+  const cappedDelay = Math.min(delayMs, 180);
+
   return (
     <div
       ref={ref}
       className={`bo-reveal ${visible ? 'is-visible' : ''} ${className}`}
-      style={delayMs ? { transitionDelay: `${delayMs}ms` } : undefined}
+      style={cappedDelay ? { transitionDelay: `${cappedDelay}ms` } : undefined}
     >
       {children}
     </div>

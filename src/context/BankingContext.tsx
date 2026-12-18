@@ -56,10 +56,53 @@ export interface SavingsVault {
 }
 
 export interface ClientProfile {
+  id?: number;
   name: string;
+  firstName?: string;
+  surname?: string;
+  username?: string;
   email: string;
+  svnrMasked?: string;
+  accountType?: 'personal' | 'business';
+  businessName?: string;
+  emailVerified?: boolean;
   tier: string;
   memberSince: string;
+}
+
+export interface ServerAuthUser {
+  id: number;
+  username: string;
+  firstName: string;
+  surname: string;
+  fullName: string;
+  email: string;
+  svnrMasked: string;
+  accountType: 'personal' | 'business';
+  businessName?: string;
+  emailVerified: boolean;
+  createdAt: string;
+}
+
+export interface RegisterAccountResult {
+  ok: boolean;
+  error?: string;
+  user?: ServerAuthUser;
+  emailDelivery?: 'sent' | 'smtp_not_configured' | 'smtp_error';
+  verificationCodePreview?: string;
+}
+
+export interface VerifyEmailResult {
+  ok: boolean;
+  error?: string;
+}
+
+export interface ResendVerificationResult {
+  ok: boolean;
+  alreadyVerified?: boolean;
+  error?: string;
+  emailDelivery?: 'sent' | 'smtp_not_configured' | 'smtp_error';
+  verificationCodePreview?: string;
 }
 
 export interface ActiveSubscription {
@@ -92,7 +135,22 @@ interface PersistedBankingState {
 }
 
 interface BankingContextValue extends PersistedBankingState {
+  hasServerSession: boolean;
   signIn: (email?: string) => void;
+  enterPortal: () => void;
+  registerAccount: (params: {
+    firstName: string;
+    surname: string;
+    email: string;
+    svnr: string;
+    password: string;
+    accountType: 'personal' | 'business';
+    businessName?: string;
+  }) => Promise<RegisterAccountResult>;
+  loginWithCredentials: (identifier: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  verifyEmailCode: (code: string) => Promise<VerifyEmailResult>;
+  resendVerificationEmail: () => Promise<ResendVerificationResult>;
+  refreshSessionProfile: () => Promise<void>;
   signOut: () => void;
   executeTransfer: (params: {
     fromAccountId: string;
@@ -440,9 +498,19 @@ function loadInitialState(): PersistedBankingState {
         swiftCode: acc.swiftCode ?? 'BLOCGB2LXXX',
       };
     });
+    const loadedProfile = parsed.profile
+      ? {
+          ...INITIAL_STATE.profile,
+          ...parsed.profile,
+        }
+      : INITIAL_STATE.profile;
+
     return {
       ...INITIAL_STATE,
       ...parsed,
+      // Server-registered sessions rely on memory-only tokens and require sign-in on reload
+      isAuthenticated: loadedProfile.id ? false : Boolean(parsed.isAuthenticated),
+      profile: loadedProfile,
       accounts: normalizedAccounts,
       activeSubscriptions: Array.isArray(parsed.activeSubscriptions)
         ? parsed.activeSubscriptions
@@ -457,33 +525,281 @@ function loadInitialState(): PersistedBankingState {
   }
 }
 
+function mapServerUserToProfile(user: ServerAuthUser): ClientProfile {
+  const year = user.createdAt ? new Date(user.createdAt).getFullYear() : new Date().getFullYear();
+  return {
+    id: user.id,
+    name: user.fullName || `${user.firstName} ${user.surname}`.trim(),
+    firstName: user.firstName,
+    surname: user.surname,
+    username: user.username,
+    email: user.email,
+    svnrMasked: user.svnrMasked,
+    accountType: user.accountType,
+    businessName: user.businessName,
+    emailVerified: user.emailVerified,
+    tier:
+      user.accountType === 'business'
+        ? user.businessName
+          ? `Business Banking · ${user.businessName}`
+          : 'BlueOcean Business Banking'
+        : 'BlueOcean Personal Banking',
+    memberSince: String(Number.isFinite(year) ? year : new Date().getFullYear()),
+  };
+}
+
 const BankingContext = createContext<BankingContextValue | null>(null);
 
 export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<PersistedBankingState>(loadInitialState);
+  // Session token is held strictly in JS memory (never localStorage or sessionStorage)
+  const [authToken, setAuthToken] = useState<string | null>(null);
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      const sanitizedProfile: ClientProfile = {
+        ...state.profile,
+        svnrMasked: undefined,
+      };
+      const payloadToStore: PersistedBankingState = {
+        ...state,
+        isAuthenticated: state.profile.id ? false : state.isAuthenticated,
+        profile: sanitizedProfile,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payloadToStore));
     } catch {
       // ignore storage quota errors
     }
   }, [state]);
 
   const signIn = useCallback((email?: string) => {
+    setAuthToken(null);
     setState((prev) => ({
       ...prev,
       isAuthenticated: true,
       profile: {
-        ...prev.profile,
-        email: email && email.trim() ? email.trim() : prev.profile.email,
+        ...INITIAL_STATE.profile,
+        email: email && email.trim() ? email.trim() : INITIAL_STATE.profile.email,
       },
     }));
   }, []);
 
-  const signOut = useCallback(() => {
-    setState((prev) => ({ ...prev, isAuthenticated: false }));
+  const enterPortal = useCallback(() => {
+    setState((prev) => ({ ...prev, isAuthenticated: true }));
   }, []);
+
+  const registerAccount = useCallback(
+    async (params: {
+      firstName: string;
+      surname: string;
+      email: string;
+      svnr: string;
+      password: string;
+      accountType: 'personal' | 'business';
+      businessName?: string;
+    }): Promise<RegisterAccountResult> => {
+      try {
+        const response = await fetch('/api/auth/signup', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+        });
+        const data = (await response.json().catch(() => ({}))) as {
+          error?: string;
+          token?: string;
+          user?: ServerAuthUser;
+          emailDelivery?: 'sent' | 'smtp_not_configured' | 'smtp_error';
+          verificationCodePreview?: string;
+        };
+
+        if (!response.ok || !data.user || !data.token) {
+          return {
+            ok: false,
+            error: data.error || 'Unable to create your account. Please check your details.',
+          };
+        }
+
+        const mappedProfile = mapServerUserToProfile(data.user);
+        setAuthToken(data.token);
+        setState((prev) => ({
+          ...prev,
+          profile: mappedProfile,
+          cards: prev.cards.map((c) => ({
+            ...c,
+            holder: mappedProfile.name.toUpperCase(),
+          })),
+        }));
+
+        return {
+          ok: true,
+          user: data.user,
+          emailDelivery: data.emailDelivery,
+          verificationCodePreview: data.verificationCodePreview,
+        };
+      } catch {
+        return {
+          ok: false,
+          error: 'Could not reach the banking server. Please try again in a moment.',
+        };
+      }
+    },
+    []
+  );
+
+  const loginWithCredentials = useCallback(
+    async (identifier: string, password: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const response = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier, password }),
+        });
+        const data = (await response.json().catch(() => ({}))) as {
+          error?: string;
+          token?: string;
+          user?: ServerAuthUser;
+        };
+
+        if (!response.ok || !data.user || !data.token) {
+          return {
+            ok: false,
+            error: data.error || 'Invalid login credentials. Please check and try again.',
+          };
+        }
+
+        const mappedProfile = mapServerUserToProfile(data.user);
+        setAuthToken(data.token);
+        setState((prev) => ({
+          ...prev,
+          isAuthenticated: true,
+          profile: mappedProfile,
+          cards: prev.cards.map((c) => ({
+            ...c,
+            holder: mappedProfile.name.toUpperCase(),
+          })),
+        }));
+
+        return { ok: true };
+      } catch {
+        return {
+          ok: false,
+          error: 'Could not reach the banking server. Please try again in a moment.',
+        };
+      }
+    },
+    []
+  );
+
+  const verifyEmailCode = useCallback(
+    async (code: string): Promise<VerifyEmailResult> => {
+      if (!authToken) {
+        return { ok: false, error: 'Please sign in first to confirm your email.' };
+      }
+      try {
+        const response = await fetch('/api/auth/verify-email', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ code: code.trim() }),
+        });
+        const data = (await response.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          user?: ServerAuthUser;
+        };
+        if (!response.ok || !data.ok) {
+          return {
+            ok: false,
+            error: data.error || 'Invalid confirmation code. Please try again.',
+          };
+        }
+        setState((prev) => ({
+          ...prev,
+          profile: data.user
+            ? mapServerUserToProfile(data.user)
+            : { ...prev.profile, emailVerified: true },
+        }));
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Could not verify code right now. Please try again.' };
+      }
+    },
+    [authToken]
+  );
+
+  const resendVerificationEmail = useCallback(async (): Promise<ResendVerificationResult> => {
+    if (!authToken) {
+      return { ok: false, error: 'Please sign in first.' };
+    }
+    try {
+      const response = await fetch('/api/auth/resend-verification', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+      const data = (await response.json().catch(() => ({}))) as {
+        ok?: boolean;
+        alreadyVerified?: boolean;
+        error?: string;
+        emailDelivery?: 'sent' | 'smtp_not_configured' | 'smtp_error';
+        verificationCodePreview?: string;
+      };
+      if (!response.ok || !data.ok) {
+        return {
+          ok: false,
+          error: data.error || 'Unable to resend confirmation email.',
+        };
+      }
+      if (data.alreadyVerified) {
+        setState((prev) => ({
+          ...prev,
+          profile: { ...prev.profile, emailVerified: true },
+        }));
+      }
+      return {
+        ok: true,
+        alreadyVerified: data.alreadyVerified,
+        emailDelivery: data.emailDelivery,
+        verificationCodePreview: data.verificationCodePreview,
+      };
+    } catch {
+      return { ok: false, error: 'Could not reach the mail service right now.' };
+    }
+  }, [authToken]);
+
+  const refreshSessionProfile = useCallback(async () => {
+    if (!authToken) return;
+    try {
+      const response = await fetch('/api/auth/me', {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!response.ok) return;
+      const data = (await response.json().catch(() => ({}))) as { user?: ServerAuthUser };
+      if (data.user) {
+        setState((prev) => ({
+          ...prev,
+          profile: mapServerUserToProfile(data.user!),
+        }));
+      }
+    } catch {
+      // ignore transient refresh failure
+    }
+  }, [authToken]);
+
+  const signOut = useCallback(() => {
+    if (authToken) {
+      fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${authToken}` },
+      }).catch(() => {});
+    }
+    setAuthToken(null);
+    setState((prev) => ({ ...prev, isAuthenticated: false }));
+  }, [authToken]);
 
   const executeTransfer = useCallback(
     (params: {
@@ -993,7 +1309,14 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const value = useMemo<BankingContextValue>(
     () => ({
       ...state,
+      hasServerSession: Boolean(authToken),
       signIn,
+      enterPortal,
+      registerAccount,
+      loginWithCredentials,
+      verifyEmailCode,
+      resendVerificationEmail,
+      refreshSessionProfile,
       signOut,
       executeTransfer,
       toggleCardSetting,
@@ -1013,7 +1336,14 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }),
     [
       state,
+      authToken,
       signIn,
+      enterPortal,
+      registerAccount,
+      loginWithCredentials,
+      verifyEmailCode,
+      resendVerificationEmail,
+      refreshSessionProfile,
       signOut,
       executeTransfer,
       toggleCardSetting,
