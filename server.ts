@@ -1,12 +1,23 @@
 import 'dotenv/config';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
-import Database from 'better-sqlite3';
 import nodemailer from 'nodemailer';
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  db,
+  UserRow,
+  sha256,
+  hashPassword,
+  verifyPassword,
+  escapeHtml,
+  normalizeSvnr,
+  generateUniqueUsername,
+  sanitizeUser,
+  getUserTransactions,
+} from './db.ts';
+import { createAdminRouter } from './admin-routes.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,148 +25,8 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-// --- SQLite Database Initialization ---
-const defaultDbPath = path.resolve(__dirname, 'data', 'blueocean.db');
-const dbFilePath = process.env.DB_PATH ? path.resolve(process.env.DB_PATH) : defaultDbPath;
-fs.mkdirSync(path.dirname(dbFilePath), { recursive: true });
-
-const db = new Database(dbFilePath);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
-
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT UNIQUE NOT NULL,
-    first_name TEXT NOT NULL,
-    surname TEXT NOT NULL,
-    email TEXT UNIQUE NOT NULL,
-    svnr TEXT UNIQUE NOT NULL,
-    account_type TEXT NOT NULL DEFAULT 'personal',
-    business_name TEXT,
-    password_hash TEXT NOT NULL,
-    email_verified INTEGER NOT NULL DEFAULT 0,
-    verification_token_hash TEXT,
-    verification_code_hash TEXT,
-    verification_expires_at TEXT,
-    created_at TEXT NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    token_hash TEXT UNIQUE NOT NULL,
-    expires_at TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-
-  CREATE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash);
-  CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
-  CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
-  CREATE INDEX IF NOT EXISTS idx_users_svnr ON users(svnr);
-`);
-
-interface UserRow {
-  id: number;
-  username: string;
-  first_name: string;
-  surname: string;
-  email: string;
-  svnr: string;
-  account_type: string;
-  business_name: string | null;
-  password_hash: string;
-  email_verified: number;
-  verification_token_hash: string | null;
-  verification_code_hash: string | null;
-  verification_expires_at: string | null;
-  created_at: string;
-}
-
 interface SessionUserRow extends UserRow {
   session_expires_at: string;
-}
-
-// --- Crypto & Validation Helpers ---
-function sha256(value: string): string {
-  return crypto.createHash('sha256').update(value).digest('hex');
-}
-
-function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
-}
-
-function verifyPassword(password: string, storedHash: string): boolean {
-  const parts = storedHash.split(':');
-  if (parts.length !== 2) return false;
-  const [salt, keyHex] = parts;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const storedBuf = Buffer.from(keyHex, 'hex');
-  if (derived.length !== storedBuf.length) return false;
-  return crypto.timingSafeEqual(derived, storedBuf);
-}
-
-function escapeHtml(input: string): string {
-  return input
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function normalizeSvnr(raw: string): string {
-  return raw.replace(/[\s-]+/g, '').toUpperCase();
-}
-
-function maskSvnr(svnr: string): string {
-  if (svnr.length <= 4) return '••••';
-  return `${'•'.repeat(Math.max(4, svnr.length - 4))}${svnr.slice(-4)}`;
-}
-
-function generateUniqueUsername(firstName: string, surname: string): string {
-  const cleanFirst = firstName
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]/g, '')
-    .slice(0, 10);
-  const cleanSur = surname
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9]/g, '')
-    .slice(0, 10);
-  const base = `${cleanFirst || 'member'}.${cleanSur || 'user'}`;
-
-  const existsStmt = db.prepare('SELECT 1 FROM users WHERE username = ?');
-  for (let attempt = 0; attempt < 25; attempt++) {
-    const suffix = crypto.randomInt(100, 9999);
-    const candidate = `${base}${suffix}`;
-    if (!existsStmt.get(candidate)) {
-      return candidate;
-    }
-  }
-  return `${base}${crypto.randomBytes(3).toString('hex')}`;
-}
-
-function sanitizeUser(row: UserRow) {
-  return {
-    id: row.id,
-    username: row.username,
-    firstName: row.first_name,
-    surname: row.surname,
-    fullName: `${row.first_name} ${row.surname}`.trim(),
-    email: row.email,
-    svnrMasked: maskSvnr(row.svnr),
-    accountType: row.account_type === 'business' ? 'business' : 'personal',
-    businessName: row.business_name ?? undefined,
-    emailVerified: Boolean(row.email_verified),
-    createdAt: row.created_at,
-  };
 }
 
 function createSession(userId: number): string {
@@ -188,7 +59,7 @@ function getAuthenticatedUser(req: Request): UserRow | null {
     .get(tokenHash) as SessionUserRow | undefined;
 
   if (!row) return null;
-  if (new Date(row.session_expires_at).getTime() < Date.now()) {
+  if (new Date(row.session_expires_at).getTime() < Date.now() || row.account_status === 'frozen') {
     db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
     return null;
   }
@@ -289,7 +160,7 @@ async function sendConfirmationEmail(params: {
   }
 }
 
-// --- Simple In-Memory Rate Limiter for Auth Routes ---
+// --- In-Memory Rate Limiter for Auth Routes ---
 const rateMap = new Map<string, { count: number; resetAt: number }>();
 
 function authRateLimit(req: Request, res: Response, next: NextFunction): void {
@@ -412,8 +283,8 @@ async function startServer() {
           `INSERT INTO users (
             username, first_name, surname, email, svnr, account_type, business_name,
             password_hash, email_verified, verification_token_hash, verification_code_hash,
-            verification_expires_at, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+            verification_expires_at, balance, savings_balance, account_status, admin_notes, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, 0, 'active', '', ?)`
         )
         .run(
           username,
@@ -449,8 +320,8 @@ async function startServer() {
       res.status(201).json({
         token: sessionToken,
         user: sanitizeUser(createdUser),
+        transactions: getUserTransactions(createdUser.id),
         emailDelivery: mailResult.mode,
-        // Only surface a preview verification code when SMTP is not yet configured on the server
         ...(mailResult.mode === 'smtp_not_configured'
           ? { verificationCodePreview: verificationCode }
           : {}),
@@ -492,10 +363,18 @@ async function startServer() {
         return;
       }
 
+      if (user.account_status === 'frozen') {
+        res.status(403).json({
+          error: 'This account is currently frozen. Please contact BlueOcean Support for assistance.',
+        });
+        return;
+      }
+
       const sessionToken = createSession(user.id);
       res.json({
         token: sessionToken,
         user: sanitizeUser(user),
+        transactions: getUserTransactions(user.id),
       });
     } catch (err) {
       console.error('[BlueOcean Auth] Login error:', err);
@@ -503,14 +382,131 @@ async function startServer() {
     }
   });
 
-  // --- Auth: Current User ---
+  // --- Auth: Current User + Latest DB Balances & Transactions ---
   app.get('/api/auth/me', (req, res) => {
     const user = getAuthenticatedUser(req);
     if (!user) {
       res.status(401).json({ error: 'Not authenticated.' });
       return;
     }
-    res.json({ user: sanitizeUser(user) });
+    res.json({
+      user: sanitizeUser(user),
+      transactions: getUserTransactions(user.id),
+    });
+  });
+
+  // --- Account: Persist Customer Transfer to SQLite so Admin Sees Live Balances ---
+  app.post('/api/account/transfer', (req, res) => {
+    try {
+      const user = getAuthenticatedUser(req);
+      if (!user) {
+        res.status(401).json({ error: 'Please sign in first.' });
+        return;
+      }
+
+      const body = req.body ?? {};
+      const fromBucket = body.fromBucket === 'savings' ? 'savings' : 'checking';
+      const toBucket = body.toBucket === 'savings' ? 'savings' : 'checking';
+      const mode =
+        body.mode === 'internal' || body.mode === 'wire' || body.mode === 'bill'
+          ? body.mode
+          : 'wire';
+      const amount = Number(body.amount);
+      const description =
+        typeof body.description === 'string' && body.description.trim()
+          ? body.description.trim().slice(0, 140)
+          : mode === 'internal'
+            ? 'Internal Account Transfer'
+            : mode === 'bill'
+              ? 'Bill Payment'
+              : 'Outbound Wire / ACH';
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        res.status(400).json({ error: 'Enter a valid transfer amount.' });
+        return;
+      }
+
+      const sourceBalance =
+        fromBucket === 'savings' ? Number(user.savings_balance ?? 0) : Number(user.balance ?? 0);
+      if (sourceBalance < amount) {
+        res.status(400).json({ error: 'Insufficient balance.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const today = now.slice(0, 10);
+      const refNum = `BO-${mode === 'wire' ? 'WIR' : mode === 'bill' ? 'BIL' : 'INT'}-${crypto.randomInt(10000, 99999)}`;
+
+      const runTx = db.transaction(() => {
+        if (fromBucket === 'savings') {
+          db.prepare('UPDATE users SET savings_balance = ROUND(savings_balance - ?, 2) WHERE id = ?').run(
+            amount,
+            user.id
+          );
+        } else {
+          db.prepare('UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?').run(
+            amount,
+            user.id
+          );
+        }
+
+        if (mode === 'internal' && toBucket !== fromBucket) {
+          if (toBucket === 'savings') {
+            db.prepare('UPDATE users SET savings_balance = ROUND(savings_balance + ?, 2) WHERE id = ?').run(
+              amount,
+              user.id
+            );
+          } else {
+            db.prepare('UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?').run(
+              amount,
+              user.id
+            );
+          }
+        }
+
+        db.prepare(
+          `INSERT INTO user_transactions (
+            user_id, date, merchant, category, account_bucket, type, status, amount, reference, created_at
+          ) VALUES (?, ?, ?, ?, ?, 'debit', 'Posted', ?, ?, ?)`
+        ).run(
+          user.id,
+          today,
+          description,
+          mode === 'internal' ? 'Internal Transfer' : mode === 'bill' ? 'Bill Pay' : 'Wire / ACH',
+          fromBucket,
+          Number(amount.toFixed(2)),
+          refNum,
+          now
+        );
+
+        if (mode === 'internal' && toBucket !== fromBucket) {
+          db.prepare(
+            `INSERT INTO user_transactions (
+              user_id, date, merchant, category, account_bucket, type, status, amount, reference, created_at
+            ) VALUES (?, ?, ?, 'Internal Transfer', ?, 'credit', 'Posted', ?, ?, ?)`
+          ).run(
+            user.id,
+            today,
+            `Transfer from ${fromBucket === 'savings' ? 'Savings' : 'Checking'}`,
+            toBucket,
+            Number(amount.toFixed(2)),
+            refNum,
+            now
+          );
+        }
+      });
+
+      runTx();
+      const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as UserRow;
+      res.json({
+        ok: true,
+        user: sanitizeUser(updated),
+        transactions: getUserTransactions(user.id),
+      });
+    } catch (err) {
+      console.error('[BlueOcean Account] Transfer error:', err);
+      res.status(500).json({ error: 'Unable to record transfer.' });
+    }
   });
 
   // --- Auth: Verify Email via 6-Digit Code or Link Token ---
@@ -701,7 +697,13 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  // Return JSON 404 for unknown API paths instead of falling through to index.html
+  // In development preview only, allow testing /admin.html on the dev server.
+  // In production (NODE_ENV=production), Admin runs STRICTLY on its own separate port via admin-server.ts.
+  if (!IS_PROD) {
+    app.use('/api/admin', createAdminRouter());
+  }
+
+  // Return JSON 404 for unknown API paths
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API route not found.' });
   });
@@ -711,11 +713,30 @@ async function startServer() {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
-      appType: 'spa',
+      appType: 'mpa',
     });
     app.use(vite.middlewares);
+    app.use(async (_req, res, next) => {
+      try {
+        const html = await vite.transformIndexHtml(
+          '/',
+          await (await import('node:fs/promises')).readFile(path.resolve(__dirname, 'index.html'), 'utf-8')
+        );
+        res.status(200).setHeader('Content-Type', 'text/html').end(html);
+      } catch (e) {
+        next(e);
+      }
+    });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    // Block admin.html on the public customer port in production
+    app.use((req, res, next) => {
+      if (req.path === '/admin.html' || req.path === '/admin' || req.path.startsWith('/admin/')) {
+        res.status(404).send('Not found');
+        return;
+      }
+      next();
+    });
     app.use(express.static(distDir, { maxAge: '14d' }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));

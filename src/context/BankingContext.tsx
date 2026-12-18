@@ -81,7 +81,22 @@ export interface ServerAuthUser {
   accountType: 'personal' | 'business';
   businessName?: string;
   emailVerified: boolean;
+  balance?: number;
+  savingsBalance?: number;
+  accountStatus?: 'active' | 'under_review' | 'frozen';
   createdAt: string;
+}
+
+export interface ServerTransactionRow {
+  id: number;
+  date: string;
+  merchant: string;
+  category: string;
+  account_bucket: 'checking' | 'savings';
+  type: 'credit' | 'debit';
+  status: 'Posted' | 'Pending';
+  amount: number;
+  reference: string;
 }
 
 export interface RegisterAccountResult {
@@ -548,6 +563,61 @@ function mapServerUserToProfile(user: ServerAuthUser): ClientProfile {
   };
 }
 
+function buildAccountsFromServerUser(user: ServerAuthUser): BankAccount[] {
+  const suffix = String(1000 + ((user.id * 7919) % 8999));
+  const savSuffix = String(1000 + ((user.id * 3571) % 8999));
+  const isBusiness = user.accountType === 'business';
+  return [
+    {
+      id: 'acc-checking',
+      name: isBusiness
+        ? user.businessName
+          ? `${user.businessName} Operating`
+          : 'Global Business Account'
+        : 'Personal Global Account',
+      type: isBusiness ? 'Business' : 'Checking',
+      accountCategory: isBusiness ? 'business' : 'personal',
+      receivingCurrencies: isBusiness ? 'USD · EUR · GBP · 38+ Currencies' : 'USD · EUR · GBP',
+      iban: `GB29 BLOC 2048 1900 ${suffix} ${isBusiness ? '88' : '01'}`,
+      swiftCode: 'BLOCGB2LXXX',
+      accountNumberMasked: `•••• ${suffix}`,
+      routingNumber: '021000842',
+      apy: isBusiness ? 5.1 : 0.5,
+      balance: Number(user.balance ?? 0),
+      pending: 0,
+    },
+    {
+      id: 'acc-savings',
+      name: isBusiness ? 'Business High-Yield Savings' : 'Personal High-Yield Savings',
+      type: 'Savings',
+      accountCategory: isBusiness ? 'business' : 'personal',
+      receivingCurrencies: 'USD',
+      iban: `GB29 BLOC 2048 1900 ${savSuffix} 02`,
+      swiftCode: 'BLOCGB2LXXX',
+      accountNumberMasked: `•••• ${savSuffix}`,
+      routingNumber: '021000842',
+      apy: 4.85,
+      balance: Number(user.savingsBalance ?? 0),
+      pending: 0,
+    },
+  ];
+}
+
+function mapServerTransactions(rows?: ServerTransactionRow[]): BankTransaction[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.map((row) => ({
+    id: `srv-tx-${row.id}`,
+    date: row.date,
+    merchant: row.merchant,
+    category: row.category,
+    accountId: row.account_bucket === 'savings' ? 'acc-savings' : 'acc-checking',
+    type: row.type === 'credit' ? 'credit' : 'debit',
+    status: row.status === 'Pending' ? 'Pending' : 'Posted',
+    amount: Number(row.amount),
+    reference: row.reference,
+  }));
+}
+
 const BankingContext = createContext<BankingContextValue | null>(null);
 
 export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -608,6 +678,7 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           error?: string;
           token?: string;
           user?: ServerAuthUser;
+          transactions?: ServerTransactionRow[];
           emailDelivery?: 'sent' | 'smtp_not_configured' | 'smtp_error';
           verificationCodePreview?: string;
         };
@@ -624,6 +695,8 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         setState((prev) => ({
           ...prev,
           profile: mappedProfile,
+          accounts: buildAccountsFromServerUser(data.user!),
+          transactions: mapServerTransactions(data.transactions),
           cards: prev.cards.map((c) => ({
             ...c,
             holder: mappedProfile.name.toUpperCase(),
@@ -658,6 +731,7 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           error?: string;
           token?: string;
           user?: ServerAuthUser;
+          transactions?: ServerTransactionRow[];
         };
 
         if (!response.ok || !data.user || !data.token) {
@@ -673,6 +747,8 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
           ...prev,
           isAuthenticated: true,
           profile: mappedProfile,
+          accounts: buildAccountsFromServerUser(data.user!),
+          transactions: mapServerTransactions(data.transactions),
           cards: prev.cards.map((c) => ({
             ...c,
             holder: mappedProfile.name.toUpperCase(),
@@ -777,12 +853,24 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const response = await fetch('/api/auth/me', {
         headers: { Authorization: `Bearer ${authToken}` },
       });
+      if (response.status === 401) {
+        setAuthToken(null);
+        setState((prev) => ({ ...prev, isAuthenticated: false }));
+        return;
+      }
       if (!response.ok) return;
-      const data = (await response.json().catch(() => ({}))) as { user?: ServerAuthUser };
+      const data = (await response.json().catch(() => ({}))) as {
+        user?: ServerAuthUser;
+        transactions?: ServerTransactionRow[];
+      };
       if (data.user) {
         setState((prev) => ({
           ...prev,
           profile: mapServerUserToProfile(data.user!),
+          accounts: buildAccountsFromServerUser(data.user!),
+          transactions: Array.isArray(data.transactions)
+            ? mapServerTransactions(data.transactions)
+            : prev.transactions,
         }));
       }
     } catch {
@@ -882,9 +970,48 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       });
 
+      if (authToken) {
+        const fromBucket = params.fromAccountId === 'acc-savings' ? 'savings' : 'checking';
+        const toBucket = params.toAccountId === 'acc-savings' ? 'savings' : 'checking';
+        const description =
+          params.mode === 'internal'
+            ? `Internal Transfer${params.memo.trim() ? ` — ${params.memo.trim()}` : ''}`
+            : `${params.externalRecipient?.trim() || (params.mode === 'bill' ? 'Bill Payment' : 'Wire / ACH')}${
+                params.memo.trim() ? ` — ${params.memo.trim()}` : ''
+              }`;
+
+        fetch('/api/account/transfer', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            fromBucket,
+            toBucket,
+            mode: params.mode,
+            amount,
+            description,
+          }),
+        })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((data: { user?: ServerAuthUser; transactions?: ServerTransactionRow[] } | null) => {
+            if (data?.user) {
+              setState((prev) => ({
+                ...prev,
+                accounts: buildAccountsFromServerUser(data.user!),
+                transactions: Array.isArray(data.transactions)
+                  ? mapServerTransactions(data.transactions)
+                  : prev.transactions,
+              }));
+            }
+          })
+          .catch(() => {});
+      }
+
       return { ok: true };
     },
-    [state.accounts]
+    [state.accounts, authToken]
   );
 
   const toggleCardSetting = useCallback(

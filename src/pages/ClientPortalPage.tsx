@@ -1260,6 +1260,19 @@ export const ClientPortalPage: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              {hasServerSession && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await refreshSessionProfile();
+                    pushToast('Synced latest balance and transactions from your account.', 'info');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 h-10 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Sync Balance</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setActiveTab('transfers')}
