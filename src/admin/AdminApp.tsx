@@ -22,6 +22,8 @@ import {
   CheckCircle2,
   Copy,
   Menu,
+  Ban,
+  ShieldCheck,
 } from 'lucide-react';
 import { BlueOceanLogo } from '../components/BlueOceanLogo';
 
@@ -40,6 +42,8 @@ interface AdminUser {
   balance: number;
   savingsBalance: number;
   accountStatus: 'active' | 'under_review' | 'frozen';
+  transfersBlocked: boolean;
+  transferBlockReason: string;
   adminNotes: string;
   createdAt: string;
 }
@@ -77,10 +81,11 @@ interface OverviewStats {
   totalCombinedBalance: number;
   unverifiedCount: number;
   flaggedCount: number;
+  transfersBlockedCount: number;
 }
 
 type AdminSection = 'accounts' | 'audit';
-type AccountFilter = 'all' | 'personal' | 'business' | 'unverified' | 'flagged';
+type AccountFilter = 'all' | 'personal' | 'business' | 'unverified' | 'flagged' | 'transfers_blocked';
 type DrawerTab = 'balance' | 'details' | 'security' | 'transactions';
 
 function formatUsd(val: number): string {
@@ -161,9 +166,12 @@ export const AdminApp: React.FC = () => {
   const [editBusinessName, setEditBusinessName] = useState('');
   const [editStatus, setEditStatus] = useState<'active' | 'under_review' | 'frozen'>('active');
   const [editEmailVerified, setEditEmailVerified] = useState(false);
+  const [editTransfersBlocked, setEditTransfersBlocked] = useState(false);
+  const [editTransferBlockReason, setEditTransferBlockReason] = useState('');
   const [editNotes, setEditNotes] = useState('');
 
   // Security tools inside drawer
+  const [quickBlockReason, setQuickBlockReason] = useState('');
   const [resetNewPass, setResetNewPass] = useState('');
   const [showResetPass, setShowResetPass] = useState(false);
   const [deleteConfirmText, setDeleteConfirmText] = useState('');
@@ -277,6 +285,9 @@ export const AdminApp: React.FC = () => {
     setEditBusinessName(u.businessName ?? '');
     setEditStatus(u.accountStatus);
     setEditEmailVerified(u.emailVerified);
+    setEditTransfersBlocked(Boolean(u.transfersBlocked));
+    setEditTransferBlockReason(u.transferBlockReason ?? '');
+    setQuickBlockReason(u.transferBlockReason ?? '');
     setEditNotes(u.adminNotes ?? '');
   }, []);
 
@@ -452,6 +463,8 @@ export const AdminApp: React.FC = () => {
           businessName: editAccountType === 'business' ? editBusinessName.trim() : null,
           accountStatus: editStatus,
           emailVerified: editEmailVerified,
+          transfersBlocked: editTransfersBlocked,
+          transferBlockReason: editTransferBlockReason.trim(),
           adminNotes: editNotes,
         }),
       });
@@ -530,6 +543,42 @@ export const AdminApp: React.FC = () => {
             : 'Account reactivated.',
       });
       loadWorkspaceData();
+    } finally {
+      setDrawerSaving(false);
+    }
+  };
+
+  const handleToggleTransferBlock = async (block: boolean) => {
+    if (!selectedUser) return;
+    setDrawerSaving(true);
+    setDrawerFeedback(null);
+    try {
+      const res = await fetch(`/api/admin/users/${selectedUser.id}/transfer-block`, {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          blocked: block,
+          reason: block ? quickBlockReason.trim() : '',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.user) {
+        setDrawerFeedback({
+          type: 'error',
+          text: data.error || 'Could not update client transfer restriction.',
+        });
+        return;
+      }
+      setSelectedUser(data.user);
+      populateEditFields(data.user);
+      const msg = block
+        ? `Outbound transfers blocked for @${data.user.username}.`
+        : `Outbound transfers unblocked for @${data.user.username}.`;
+      setDrawerFeedback({ type: 'ok', text: msg });
+      showToast('ok', msg);
+      loadWorkspaceData();
+    } catch {
+      setDrawerFeedback({ type: 'error', text: 'Failed to update transfer restriction.' });
     } finally {
       setDrawerSaving(false);
     }
@@ -788,6 +837,7 @@ export const AdminApp: React.FC = () => {
     { id: 'business', label: 'Business' },
     { id: 'unverified', label: 'Unverified Email' },
     { id: 'flagged', label: 'Frozen / Review' },
+    { id: 'transfers_blocked', label: 'Transfers Blocked' },
   ];
 
   const quickReasons =
@@ -1030,11 +1080,15 @@ export const AdminApp: React.FC = () => {
             </div>
 
             <div className="p-5">
-              <div className="text-xs font-medium text-slate-500">Frozen or Under Review</div>
+              <div className="text-xs font-medium text-slate-500">Holds &amp; Transfer Blocks</div>
               <div className="mt-1 font-mono tabular-nums text-2xl font-semibold text-red-600">
-                {overview ? overview.flaggedCount : '—'}
+                {overview ? overview.flaggedCount + overview.transfersBlockedCount : '—'}
               </div>
-              <div className="mt-1 text-xs text-slate-500">Requires support action</div>
+              <div className="mt-1 text-xs text-slate-500">
+                {overview
+                  ? `${overview.flaggedCount} Frozen/Review · ${overview.transfersBlockedCount} Transfers Blocked`
+                  : '—'}
+              </div>
             </div>
           </div>
 
@@ -1168,6 +1222,11 @@ export const AdminApp: React.FC = () => {
                             >
                               {u.emailVerified ? 'Email Verified' : 'Email Unverified'}
                             </div>
+                            {u.transfersBlocked && (
+                              <div className="mt-0.5 text-red-700 font-semibold">
+                                Transfers Blocked
+                              </div>
+                            )}
                           </td>
                           <td className="py-3.5 px-4 text-right whitespace-nowrap">
                             <button
@@ -1329,6 +1388,29 @@ export const AdminApp: React.FC = () => {
                     </div>
                   </div>
                 </div>
+
+                {selectedUser.transfersBlocked && (
+                  <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5 text-xs text-red-800">
+                      <Ban className="w-4 h-4 shrink-0 mt-0.5 text-red-700" />
+                      <div>
+                        <div className="font-semibold">Outbound Transfers Blocked</div>
+                        <div className="text-red-700 mt-0.5">
+                          {selectedUser.transferBlockReason ||
+                            'Client cannot send bank transfers, wires, or bill payments.'}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleTransferBlock(false)}
+                      disabled={drawerSaving}
+                      className="px-3 h-8 rounded-lg bg-white border border-red-300 hover:bg-red-100 text-xs font-semibold text-red-800 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Unblock
+                    </button>
+                  </div>
+                )}
 
                 {/* Drawer Section Tabs */}
                 <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
@@ -1673,6 +1755,34 @@ export const AdminApp: React.FC = () => {
                       />
                     </label>
 
+                    <div className="p-3.5 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
+                      <label className="flex items-center justify-between cursor-pointer">
+                        <div>
+                          <div className="text-xs font-semibold text-slate-900">
+                            Block Outbound Client Transfers
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            Prevents this customer from sending transfers to other accounts, wires, or bills.
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={editTransfersBlocked}
+                          onChange={(e) => setEditTransfersBlocked(e.target.checked)}
+                          className="w-4 h-4 accent-[#921B2D]"
+                        />
+                      </label>
+                      {editTransfersBlocked && (
+                        <input
+                          type="text"
+                          value={editTransferBlockReason}
+                          onChange={(e) => setEditTransferBlockReason(e.target.value)}
+                          placeholder="Reason shown to client (optional, e.g. Pending compliance check)"
+                          className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-white text-xs text-slate-900 focus:outline-none focus:border-[#921B2D]"
+                        />
+                      )}
+                    </div>
+
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">
                         Internal Support Notes (Admin Only)
@@ -1700,6 +1810,70 @@ export const AdminApp: React.FC = () => {
                 {/* TAB 3: FIX & SECURITY TOOLS */}
                 {drawerTab === 'security' && (
                   <div className="space-y-6">
+                    {/* Block / Unblock Client Outbound Transfers */}
+                    <div className="space-y-3 pb-5 border-b border-slate-200">
+                      <div className="flex items-center justify-between gap-3">
+                        <h3 className="text-sm font-semibold text-slate-900 flex items-center gap-2">
+                          <Ban className="w-4 h-4 text-[#921B2D]" />
+                          <span>Client Transfer Controls</span>
+                        </h3>
+                        <span
+                          className={`text-xs font-semibold ${
+                            selectedUser.transfersBlocked ? 'text-red-700' : 'text-emerald-700'
+                          }`}
+                        >
+                          {selectedUser.transfersBlocked
+                            ? 'Transfers Currently Blocked'
+                            : 'Transfers Allowed'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        Block this client from initiating bank-to-bank transfers, internal moves, wires, or bill payments while keeping their account readable.
+                      </p>
+                      <div className="space-y-2.5">
+                        <input
+                          type="text"
+                          value={quickBlockReason}
+                          onChange={(e) => setQuickBlockReason(e.target.value)}
+                          placeholder="Optional message shown to client when blocked (e.g. Account verification required)"
+                          className="w-full h-10 px-3.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:border-[#0A5C99]"
+                        />
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          {selectedUser.transfersBlocked ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleTransferBlock(false)}
+                                disabled={drawerSaving}
+                                className="inline-flex items-center gap-2 px-4 h-10 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                <ShieldCheck className="w-4 h-4" />
+                                <span>Unblock Client Transfers</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleToggleTransferBlock(true)}
+                                disabled={drawerSaving}
+                                className="inline-flex items-center gap-2 px-3.5 h-10 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                              >
+                                <span>Update Block Reason</span>
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleTransferBlock(true)}
+                              disabled={drawerSaving}
+                              className="inline-flex items-center gap-2 px-4 h-10 rounded-lg bg-[#921B2D] hover:bg-[#7A1525] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+                            >
+                              <Ban className="w-4 h-4" />
+                              <span>Block Client Transfers</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
                     {/* Quick Freeze / Unfreeze & Active Sessions */}
                     <div className="space-y-3 pb-5 border-b border-slate-200">
                       <h3 className="text-sm font-semibold text-slate-900">

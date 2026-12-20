@@ -301,7 +301,8 @@ export function createAdminRouter(): express.Router {
           COALESCE(SUM(balance), 0) AS totalCheckingBalance,
           COALESCE(SUM(savings_balance), 0) AS totalSavingsBalance,
           SUM(CASE WHEN email_verified = 0 THEN 1 ELSE 0 END) AS unverifiedCount,
-          SUM(CASE WHEN account_status != 'active' THEN 1 ELSE 0 END) AS flaggedCount
+          SUM(CASE WHEN account_status != 'active' THEN 1 ELSE 0 END) AS flaggedCount,
+          SUM(CASE WHEN transfers_blocked = 1 THEN 1 ELSE 0 END) AS transfersBlockedCount
         FROM users`
       )
       .get() as {
@@ -312,6 +313,7 @@ export function createAdminRouter(): express.Router {
       totalSavingsBalance: number;
       unverifiedCount: number | null;
       flaggedCount: number | null;
+      transfersBlockedCount: number | null;
     };
 
     res.json({
@@ -324,6 +326,7 @@ export function createAdminRouter(): express.Router {
         Number(stats.totalCheckingBalance || 0) + Number(stats.totalSavingsBalance || 0),
       unverifiedCount: stats.unverifiedCount || 0,
       flaggedCount: stats.flaggedCount || 0,
+      transfersBlockedCount: stats.transfersBlockedCount || 0,
     });
   });
 
@@ -343,6 +346,8 @@ export function createAdminRouter(): express.Router {
       whereClauses.push('email_verified = 0');
     } else if (filter === 'flagged') {
       whereClauses.push("account_status != 'active'");
+    } else if (filter === 'transfers_blocked') {
+      whereClauses.push('transfers_blocked = 1');
     }
 
     if (search) {
@@ -568,6 +573,16 @@ export function createAdminRouter(): express.Router {
         typeof body.adminNotes === 'string'
           ? body.adminNotes.trim().slice(0, 1000)
           : existing.admin_notes;
+      const transfersBlocked =
+        typeof body.transfersBlocked === 'boolean'
+          ? body.transfersBlocked
+            ? 1
+            : 0
+          : existing.transfers_blocked;
+      const transferBlockReason =
+        typeof body.transferBlockReason === 'string'
+          ? body.transferBlockReason.trim().slice(0, 240)
+          : existing.transfer_block_reason;
 
       if (firstName.length < 2 || firstName.length > 50) {
         res.status(400).json({ error: 'First name must be 2–50 characters.' });
@@ -618,6 +633,15 @@ export function createAdminRouter(): express.Router {
       if (emailVerified !== existing.email_verified) {
         changes.push(emailVerified ? 'Marked email verified' : 'Marked email unverified');
       }
+      if (transfersBlocked !== existing.transfers_blocked) {
+        changes.push(
+          transfersBlocked
+            ? `Blocked client transfers${transferBlockReason ? ` (${transferBlockReason})` : ''}`
+            : 'Unblocked client transfers'
+        );
+      } else if (transferBlockReason !== existing.transfer_block_reason && transfersBlocked) {
+        changes.push(`Updated transfer block reason (${transferBlockReason || 'default'})`);
+      }
       if (adminNotes !== existing.admin_notes) changes.push('Support notes updated');
 
       const updateTx = db.transaction(() => {
@@ -632,6 +656,8 @@ export function createAdminRouter(): express.Router {
                business_name = ?,
                account_status = ?,
                email_verified = ?,
+               transfers_blocked = ?,
+               transfer_block_reason = ?,
                admin_notes = ?
            WHERE id = ?`
         ).run(
@@ -644,6 +670,8 @@ export function createAdminRouter(): express.Router {
           businessName,
           accountStatus,
           emailVerified,
+          transfersBlocked,
+          transferBlockReason,
           adminNotes,
           userId
         );
@@ -671,6 +699,52 @@ export function createAdminRouter(): express.Router {
     } catch (err) {
       console.error('[BlueOcean Admin] Update user error:', err);
       res.status(500).json({ error: 'Unable to save account changes.' });
+    }
+  });
+
+  // Dedicated Endpoint: Block or Unblock Client Transfers
+  router.post('/users/:id/transfer-block', requireAdmin, (req: AdminRequest, res) => {
+    try {
+      const userId = Number(req.params.id);
+      if (!Number.isInteger(userId) || userId <= 0) {
+        res.status(400).json({ error: 'Invalid user ID.' });
+        return;
+      }
+
+      const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as
+        | UserRow
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Customer account not found.' });
+        return;
+      }
+
+      const blocked = Boolean(req.body?.blocked);
+      const reason =
+        typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 240) : '';
+
+      const blockTx = db.transaction(() => {
+        db.prepare(
+          'UPDATE users SET transfers_blocked = ?, transfer_block_reason = ? WHERE id = ?'
+        ).run(blocked ? 1 : 0, blocked ? reason : '', userId);
+
+        logAdminAction({
+          adminUsername: req.adminUsername || 'admin',
+          userId,
+          targetLabel: `${existing.first_name} ${existing.surname} (@${existing.username})`,
+          action: blocked ? 'Block Transfers' : 'Unblock Transfers',
+          details: blocked
+            ? `Outbound transfers blocked${reason ? `: ${reason}` : '.'}`
+            : 'Outbound transfers re-enabled for this customer.',
+        });
+      });
+
+      blockTx();
+      const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow;
+      res.json({ ok: true, user: sanitizeUserForAdmin(updated) });
+    } catch (err) {
+      console.error('[BlueOcean Admin] Transfer block error:', err);
+      res.status(500).json({ error: 'Unable to update transfer restriction.' });
     }
   });
 

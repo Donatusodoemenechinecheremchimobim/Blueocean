@@ -395,8 +395,72 @@ async function startServer() {
     });
   });
 
-  // --- Account: Persist Customer Transfer to SQLite so Admin Sees Live Balances ---
-  app.post('/api/account/transfer', (req, res) => {
+  // --- Account: Lookup Another BlueOcean Customer by @username or Email ---
+  app.get('/api/account/lookup', authRateLimit, (req, res) => {
+    const user = getAuthenticatedUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+
+    const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const cleaned = rawQuery.replace(/^@+/, '').toLowerCase();
+    if (cleaned.length < 3) {
+      res.status(400).json({ error: 'Enter a BlueOcean username or email address.' });
+      return;
+    }
+
+    const recipient = db
+      .prepare(
+        `SELECT id, username, first_name, surname, account_type, business_name, account_status
+         FROM users
+         WHERE LOWER(username) = ? OR LOWER(email) = ?
+         LIMIT 1`
+      )
+      .get(cleaned, cleaned) as
+      | Pick<
+          UserRow,
+          'id' | 'username' | 'first_name' | 'surname' | 'account_type' | 'business_name' | 'account_status'
+        >
+      | undefined;
+
+    if (!recipient) {
+      res.status(404).json({ found: false, error: 'No BlueOcean account found with that username or email.' });
+      return;
+    }
+    if (recipient.id === user.id) {
+      res.status(400).json({
+        found: false,
+        error: 'That is your own account. Use "Between My Accounts" to move funds between your checking and savings.',
+      });
+      return;
+    }
+    if (recipient.account_status === 'frozen') {
+      res.status(400).json({
+        found: false,
+        error: 'This recipient account is temporarily unable to receive transfers.',
+      });
+      return;
+    }
+
+    const displayName =
+      recipient.account_type === 'business' && recipient.business_name
+        ? `${recipient.business_name} (${recipient.first_name} ${recipient.surname})`
+        : `${recipient.first_name} ${recipient.surname}`.trim();
+
+    res.json({
+      found: true,
+      recipient: {
+        username: recipient.username,
+        displayName,
+        accountType: recipient.account_type === 'business' ? 'business' : 'personal',
+        businessName: recipient.business_name ?? undefined,
+      },
+    });
+  });
+
+  // --- Account: Atomic Customer Transfer (Supports BlueOcean-to-BlueOcean + Admin Transfer Block) ---
+  app.post('/api/account/transfer', authRateLimit, (req, res) => {
     try {
       const user = getAuthenticatedUser(req);
       if (!user) {
@@ -404,14 +468,33 @@ async function startServer() {
         return;
       }
 
+      if (user.transfers_blocked) {
+        res.status(403).json({
+          error:
+            user.transfer_block_reason?.trim() ||
+            'Outbound transfers are currently blocked on your account. Please contact BlueOcean Support.',
+          code: 'transfers_blocked',
+          user: sanitizeUser(user),
+        });
+        return;
+      }
+
       const body = req.body ?? {};
       const fromBucket = body.fromBucket === 'savings' ? 'savings' : 'checking';
       const toBucket = body.toBucket === 'savings' ? 'savings' : 'checking';
       const mode =
-        body.mode === 'internal' || body.mode === 'wire' || body.mode === 'bill'
+        body.mode === 'bank_user' ||
+        body.mode === 'internal' ||
+        body.mode === 'wire' ||
+        body.mode === 'bill'
           ? body.mode
           : 'wire';
-      const amount = Number(body.amount);
+      const amount = Number(Number(body.amount).toFixed(2));
+      const memo = typeof body.memo === 'string' ? body.memo.trim().slice(0, 100) : '';
+      const rawRecipientId =
+        typeof body.recipientIdentifier === 'string'
+          ? body.recipientIdentifier.trim().replace(/^@+/, '').toLowerCase()
+          : '';
       const description =
         typeof body.description === 'string' && body.description.trim()
           ? body.description.trim().slice(0, 140)
@@ -421,45 +504,206 @@ async function startServer() {
               ? 'Bill Payment'
               : 'Outbound Wire / ACH';
 
-      if (!Number.isFinite(amount) || amount <= 0) {
-        res.status(400).json({ error: 'Enter a valid transfer amount.' });
-        return;
-      }
-
-      const sourceBalance =
-        fromBucket === 'savings' ? Number(user.savings_balance ?? 0) : Number(user.balance ?? 0);
-      if (sourceBalance < amount) {
-        res.status(400).json({ error: 'Insufficient balance.' });
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 100000000) {
+        res.status(400).json({ error: 'Enter a valid transfer amount greater than $0.00.' });
         return;
       }
 
       const now = new Date().toISOString();
       const today = now.slice(0, 10);
+
+      if (mode === 'bank_user') {
+        if (rawRecipientId.length < 3) {
+          res.status(400).json({
+            error: 'Enter the recipient BlueOcean username or email address.',
+          });
+          return;
+        }
+
+        const refNum = `BO-P2P-${crypto.randomInt(10000, 99999)}`;
+
+        const runBankUserTx = db.transaction(() => {
+          const freshSender = db
+            .prepare('SELECT * FROM users WHERE id = ?')
+            .get(user.id) as UserRow | undefined;
+          if (!freshSender) {
+            return { status: 404 as const, error: 'Sender account not found.' };
+          }
+          if (freshSender.account_status === 'frozen') {
+            return { status: 403 as const, error: 'Your account is currently frozen.' };
+          }
+          if (freshSender.transfers_blocked) {
+            return {
+              status: 403 as const,
+              code: 'transfers_blocked' as const,
+              error:
+                freshSender.transfer_block_reason?.trim() ||
+                'Outbound transfers are currently blocked on your account. Please contact BlueOcean Support.',
+            };
+          }
+
+          const senderBalance =
+            fromBucket === 'savings'
+              ? Number(freshSender.savings_balance ?? 0)
+              : Number(freshSender.balance ?? 0);
+          if (senderBalance < amount) {
+            return { status: 400 as const, error: 'Insufficient balance in the selected account.' };
+          }
+
+          const recipient = db
+            .prepare(
+              'SELECT * FROM users WHERE LOWER(username) = ? OR LOWER(email) = ? LIMIT 1'
+            )
+            .get(rawRecipientId, rawRecipientId) as UserRow | undefined;
+
+          if (!recipient) {
+            return {
+              status: 404 as const,
+              error: 'No BlueOcean account found with that username or email.',
+            };
+          }
+          if (recipient.id === freshSender.id) {
+            return {
+              status: 400 as const,
+              error: 'Cannot transfer to your own username here. Use "Between My Accounts" instead.',
+            };
+          }
+          if (recipient.account_status === 'frozen') {
+            return {
+              status: 400 as const,
+              error: 'This recipient account is temporarily unable to receive transfers.',
+            };
+          }
+
+          // Automatically debit sender & credit recipient atomically
+          if (fromBucket === 'savings') {
+            db.prepare(
+              'UPDATE users SET savings_balance = ROUND(savings_balance - ?, 2) WHERE id = ?'
+            ).run(amount, freshSender.id);
+          } else {
+            db.prepare('UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?').run(
+              amount,
+              freshSender.id
+            );
+          }
+
+          db.prepare('UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?').run(
+            amount,
+            recipient.id
+          );
+
+          const recipientLabel =
+            recipient.account_type === 'business' && recipient.business_name
+              ? `${recipient.business_name} (@${recipient.username})`
+              : `${recipient.first_name} ${recipient.surname} (@${recipient.username})`;
+          const senderLabel =
+            freshSender.account_type === 'business' && freshSender.business_name
+              ? `${freshSender.business_name} (@${freshSender.username})`
+              : `${freshSender.first_name} ${freshSender.surname} (@${freshSender.username})`;
+
+          const senderDesc = memo
+            ? `Transfer to ${recipientLabel} — ${memo}`
+            : `Transfer to ${recipientLabel}`;
+          const recipientDesc = memo
+            ? `Transfer from ${senderLabel} — ${memo}`
+            : `Transfer from ${senderLabel}`;
+
+          db.prepare(
+            `INSERT INTO user_transactions (
+              user_id, date, merchant, category, account_bucket, type, status, amount, reference, created_at
+            ) VALUES (?, ?, ?, 'BlueOcean Transfer', ?, 'debit', 'Posted', ?, ?, ?)`
+          ).run(freshSender.id, today, senderDesc, fromBucket, amount, refNum, now);
+
+          db.prepare(
+            `INSERT INTO user_transactions (
+              user_id, date, merchant, category, account_bucket, type, status, amount, reference, created_at
+            ) VALUES (?, ?, ?, 'BlueOcean Transfer', 'checking', 'credit', 'Posted', ?, ?, ?)`
+          ).run(recipient.id, today, recipientDesc, amount, refNum, now);
+
+          return {
+            status: 200 as const,
+            reference: refNum,
+            recipientName: `${recipient.first_name} ${recipient.surname}`.trim(),
+            recipientUsername: recipient.username,
+          };
+        });
+
+        const result = runBankUserTx();
+        if (result.status !== 200) {
+          res.status(result.status).json({
+            error: result.error,
+            ...('code' in result && result.code ? { code: result.code } : {}),
+          });
+          return;
+        }
+
+        const updatedSender = db
+          .prepare('SELECT * FROM users WHERE id = ?')
+          .get(user.id) as UserRow;
+        res.json({
+          ok: true,
+          reference: result.reference,
+          recipientName: result.recipientName,
+          recipientUsername: result.recipientUsername,
+          user: sanitizeUser(updatedSender),
+          transactions: getUserTransactions(user.id),
+        });
+        return;
+      }
+
+      // Standard Internal / Wire / Bill Pay transfers (also atomic & block-checked)
+      if (mode === 'internal' && toBucket === fromBucket) {
+        res.status(400).json({ error: 'Select two different accounts for an internal transfer.' });
+        return;
+      }
+
       const refNum = `BO-${mode === 'wire' ? 'WIR' : mode === 'bill' ? 'BIL' : 'INT'}-${crypto.randomInt(10000, 99999)}`;
 
-      const runTx = db.transaction(() => {
+      const runStandardTx = db.transaction(() => {
+        const freshSender = db
+          .prepare('SELECT * FROM users WHERE id = ?')
+          .get(user.id) as UserRow | undefined;
+        if (!freshSender) {
+          return { status: 404 as const, error: 'Account not found.' };
+        }
+        if (freshSender.transfers_blocked) {
+          return {
+            status: 403 as const,
+            code: 'transfers_blocked' as const,
+            error:
+              freshSender.transfer_block_reason?.trim() ||
+              'Outbound transfers are currently blocked on your account. Please contact BlueOcean Support.',
+          };
+        }
+
+        const sourceBalance =
+          fromBucket === 'savings'
+            ? Number(freshSender.savings_balance ?? 0)
+            : Number(freshSender.balance ?? 0);
+        if (sourceBalance < amount) {
+          return { status: 400 as const, error: 'Insufficient balance in the selected account.' };
+        }
+
         if (fromBucket === 'savings') {
-          db.prepare('UPDATE users SET savings_balance = ROUND(savings_balance - ?, 2) WHERE id = ?').run(
-            amount,
-            user.id
-          );
+          db.prepare(
+            'UPDATE users SET savings_balance = ROUND(savings_balance - ?, 2) WHERE id = ?'
+          ).run(amount, freshSender.id);
         } else {
           db.prepare('UPDATE users SET balance = ROUND(balance - ?, 2) WHERE id = ?').run(
             amount,
-            user.id
+            freshSender.id
           );
         }
 
         if (mode === 'internal' && toBucket !== fromBucket) {
           if (toBucket === 'savings') {
-            db.prepare('UPDATE users SET savings_balance = ROUND(savings_balance + ?, 2) WHERE id = ?').run(
-              amount,
-              user.id
-            );
+            db.prepare(
+              'UPDATE users SET savings_balance = ROUND(savings_balance + ?, 2) WHERE id = ?'
+            ).run(amount, freshSender.id);
           } else {
             db.prepare('UPDATE users SET balance = ROUND(balance + ?, 2) WHERE id = ?').run(
               amount,
-              user.id
+              freshSender.id
             );
           }
         }
@@ -469,12 +713,12 @@ async function startServer() {
             user_id, date, merchant, category, account_bucket, type, status, amount, reference, created_at
           ) VALUES (?, ?, ?, ?, ?, 'debit', 'Posted', ?, ?, ?)`
         ).run(
-          user.id,
+          freshSender.id,
           today,
           description,
           mode === 'internal' ? 'Internal Transfer' : mode === 'bill' ? 'Bill Pay' : 'Wire / ACH',
           fromBucket,
-          Number(amount.toFixed(2)),
+          amount,
           refNum,
           now
         );
@@ -485,27 +729,38 @@ async function startServer() {
               user_id, date, merchant, category, account_bucket, type, status, amount, reference, created_at
             ) VALUES (?, ?, ?, 'Internal Transfer', ?, 'credit', 'Posted', ?, ?, ?)`
           ).run(
-            user.id,
+            freshSender.id,
             today,
             `Transfer from ${fromBucket === 'savings' ? 'Savings' : 'Checking'}`,
             toBucket,
-            Number(amount.toFixed(2)),
+            amount,
             refNum,
             now
           );
         }
+
+        return { status: 200 as const, reference: refNum };
       });
 
-      runTx();
+      const txResult = runStandardTx();
+      if (txResult.status !== 200) {
+        res.status(txResult.status).json({
+          error: txResult.error,
+          ...('code' in txResult && txResult.code ? { code: txResult.code } : {}),
+        });
+        return;
+      }
+
       const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id) as UserRow;
       res.json({
         ok: true,
+        reference: txResult.reference,
         user: sanitizeUser(updated),
         transactions: getUserTransactions(user.id),
       });
     } catch (err) {
       console.error('[BlueOcean Account] Transfer error:', err);
-      res.status(500).json({ error: 'Unable to record transfer.' });
+      res.status(500).json({ error: 'Unable to process transfer right now.' });
     }
   });
 

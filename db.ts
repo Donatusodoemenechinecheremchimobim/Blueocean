@@ -35,6 +35,8 @@ db.exec(`
     balance REAL NOT NULL DEFAULT 0,
     savings_balance REAL NOT NULL DEFAULT 0,
     account_status TEXT NOT NULL DEFAULT 'active',
+    transfers_blocked INTEGER NOT NULL DEFAULT 0,
+    transfer_block_reason TEXT NOT NULL DEFAULT '',
     admin_notes TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   );
@@ -115,6 +117,12 @@ if (!existingUserCols.has('account_status')) {
 if (!existingUserCols.has('admin_notes')) {
   db.exec("ALTER TABLE users ADD COLUMN admin_notes TEXT NOT NULL DEFAULT ''");
 }
+if (!existingUserCols.has('transfers_blocked')) {
+  db.exec('ALTER TABLE users ADD COLUMN transfers_blocked INTEGER NOT NULL DEFAULT 0');
+}
+if (!existingUserCols.has('transfer_block_reason')) {
+  db.exec("ALTER TABLE users ADD COLUMN transfer_block_reason TEXT NOT NULL DEFAULT ''");
+}
 
 export interface UserRow {
   id: number;
@@ -133,6 +141,8 @@ export interface UserRow {
   balance: number;
   savings_balance: number;
   account_status: string;
+  transfers_blocked: number;
+  transfer_block_reason: string;
   admin_notes: string;
   created_at: string;
 }
@@ -251,6 +261,8 @@ export function sanitizeUser(row: UserRow) {
       row.account_status === 'frozen' || row.account_status === 'under_review'
         ? row.account_status
         : 'active',
+    transfersBlocked: Boolean(row.transfers_blocked),
+    transferBlockReason: row.transfer_block_reason ?? '',
     createdAt: row.created_at,
   };
 }

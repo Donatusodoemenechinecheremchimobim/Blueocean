@@ -36,7 +36,13 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { useBanking, CardFinish, BankAccount, ServerAuthUser } from '../context/BankingContext';
+import {
+  useBanking,
+  CardFinish,
+  BankAccount,
+  ServerAuthUser,
+  BankRecipientInfo,
+} from '../context/BankingContext';
 import { GlassCard } from '../components/GlassCard';
 import { MetalCard3D } from '../components/MetalCard3D';
 import { BlueOceanLogo } from '../components/BlueOceanLogo';
@@ -112,6 +118,7 @@ export const ClientPortalPage: React.FC = () => {
     resendVerificationEmail,
     refreshSessionProfile,
     signOut,
+    lookupBankRecipient,
     executeTransfer,
     toggleCardSetting,
     updateCardLimit,
@@ -160,12 +167,18 @@ export const ClientPortalPage: React.FC = () => {
   const [selectedMonthIdx, setSelectedMonthIdx] = useState<number>(5);
 
   // Transfer Form
-  const [transferMode, setTransferMode] = useState<'internal' | 'wire' | 'bill'>('internal');
+  const [transferMode, setTransferMode] = useState<'bank_user' | 'internal' | 'wire' | 'bill'>('bank_user');
   const [fromAcc, setFromAcc] = useState(accounts[0]?.id ?? 'acc-checking');
   const [toAcc, setToAcc] = useState(accounts[1]?.id ?? 'acc-savings');
+  const [recipientIdentifier, setRecipientIdentifier] = useState('');
+  const [verifiedRecipient, setVerifiedRecipient] = useState<BankRecipientInfo | null>(null);
+  const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupError, setLookupError] = useState<string | null>(null);
   const [externalRecipient, setExternalRecipient] = useState('');
-  const [transferAmount, setTransferAmount] = useState('1250');
+  const [transferAmount, setTransferAmount] = useState('250');
   const [transferMemo, setTransferMemo] = useState('');
+  const [transferSubmitting, setTransferSubmitting] = useState(false);
+  const [transferFeedback, setTransferFeedback] = useState<{ type: 'ok' | 'error'; text: string } | null>(null);
 
   // Card Management & Virtual Card Purchase Studio
   const [selectedCardId, setSelectedCardId] = useState(cards[0]?.id ?? 'card-titanium');
@@ -230,32 +243,92 @@ export const ClientPortalPage: React.FC = () => {
     pushToast(`Copied receiving details for ${acc.name} — share to receive payments.`, 'success');
   };
 
-  const handleTransferSubmit = (e: React.FormEvent) => {
+  const handleVerifyRecipient = async () => {
+    setLookupError(null);
+    setVerifiedRecipient(null);
+    if (recipientIdentifier.trim().length < 3) {
+      setLookupError('Enter the recipient BlueOcean @username or email address.');
+      return;
+    }
+    setLookupLoading(true);
+    try {
+      const res = await lookupBankRecipient(recipientIdentifier);
+      if (!res.ok || !res.recipient) {
+        setLookupError(res.error || 'No BlueOcean account found.');
+        return;
+      }
+      setVerifiedRecipient(res.recipient);
+    } finally {
+      setLookupLoading(false);
+    }
+  };
+
+  const handleTransferSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setTransferFeedback(null);
+
+    if (profile.transfersBlocked) {
+      const msg =
+        profile.transferBlockReason?.trim() ||
+        'Outbound transfers are currently blocked on your account. Please contact BlueOcean Support.';
+      setTransferFeedback({ type: 'error', text: msg });
+      pushToast(msg, 'alert');
+      return;
+    }
+
     const num = Number(transferAmount);
     if (!Number.isFinite(num) || num <= 0) {
       pushToast('Enter a valid transfer amount greater than $0.', 'alert');
+      return;
+    }
+    if (transferMode === 'bank_user' && recipientIdentifier.trim().length < 3) {
+      setLookupError('Enter the recipient BlueOcean @username or email address.');
       return;
     }
     if (transferMode === 'internal' && fromAcc === toAcc) {
       pushToast('Select two different accounts for an internal transfer.', 'alert');
       return;
     }
-    const res = executeTransfer({
-      fromAccountId: fromAcc,
-      toAccountId: transferMode === 'internal' ? toAcc : undefined,
-      externalRecipient: transferMode !== 'internal' ? externalRecipient : undefined,
-      amount: num,
-      memo: transferMemo,
-      mode: transferMode,
-    });
-    if (!res.ok) {
-      pushToast(t.portal.insufficientFunds, 'alert');
-      return;
+
+    setTransferSubmitting(true);
+    try {
+      const res = await executeTransfer({
+        fromAccountId: fromAcc,
+        toAccountId: transferMode === 'internal' ? toAcc : undefined,
+        recipientIdentifier:
+          transferMode === 'bank_user'
+            ? verifiedRecipient?.username || recipientIdentifier.trim()
+            : undefined,
+        externalRecipient:
+          transferMode === 'wire' || transferMode === 'bill' ? externalRecipient : undefined,
+        amount: num,
+        memo: transferMemo,
+        mode: transferMode,
+      });
+      if (!res.ok) {
+        const errMsg = res.message || t.portal.insufficientFunds;
+        setTransferFeedback({ type: 'error', text: errMsg });
+        pushToast(errMsg, 'alert');
+        return;
+      }
+
+      const successMsg =
+        transferMode === 'bank_user' && res.recipientUsername
+          ? `Transferred ${formatCurrency(num)} to ${res.recipientName || `@${res.recipientUsername}`} (@${res.recipientUsername}). Automatically debited from your balance${res.reference ? ` (Ref: ${res.reference})` : ''}.`
+          : `${t.portal.transferSuccess}${res.reference ? ` (Ref: ${res.reference})` : ''}`;
+
+      setTransferFeedback({ type: 'ok', text: successMsg });
+      pushToast(successMsg, 'success');
+      setTransferMemo('');
+      setExternalRecipient('');
+      if (transferMode === 'bank_user') {
+        setRecipientIdentifier('');
+        setVerifiedRecipient(null);
+        setLookupError(null);
+      }
+    } finally {
+      setTransferSubmitting(false);
     }
-    pushToast(t.portal.transferSuccess, 'success');
-    setTransferMemo('');
-    setExternalRecipient('');
   };
 
   const handleFundVault = (vaultId: string) => {
@@ -1611,9 +1684,26 @@ export const ClientPortalPage: React.FC = () => {
           {/* TAB 2: TRANSFERS & BILL PAY */}
           {activeTab === 'transfers' && (
             <GlassCard className="p-6 sm:p-8 space-y-6">
+              {profile.transfersBlocked && (
+                <div
+                  role="alert"
+                  className="p-4 rounded-xl bg-[#921B2D]/10 dark:bg-[#921B2D]/20 border border-[#921B2D]/35 text-[#921B2D] dark:text-[#FF8C9C] flex items-start gap-3"
+                >
+                  <Lock className="w-5 h-5 shrink-0 mt-0.5" />
+                  <div className="space-y-1 text-xs sm:text-sm">
+                    <div className="font-semibold">Outbound Transfers Are Currently Blocked</div>
+                    <p className="opacity-90 leading-relaxed">
+                      {profile.transferBlockReason?.trim() ||
+                        'An administrator has restricted outbound transfers on your account. You can still view balances and receive funds. Contact BlueOcean Support if you need assistance.'}
+                    </p>
+                  </div>
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-[#0A2342]/6 dark:bg-white/8 w-fit">
                 {(
                   [
+                    ['bank_user', 'To BlueOcean Account'],
                     ['internal', t.portal.internalTransfer],
                     ['wire', t.portal.externalWire],
                     ['bill', t.portal.billPay],
@@ -1622,7 +1712,11 @@ export const ClientPortalPage: React.FC = () => {
                   <button
                     key={mode}
                     type="button"
-                    onClick={() => setTransferMode(mode)}
+                    onClick={() => {
+                      setTransferMode(mode);
+                      setTransferFeedback(null);
+                      setLookupError(null);
+                    }}
                     className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-medium transition-colors whitespace-nowrap cursor-pointer ${
                       transferMode === mode
                         ? 'bg-[#0A5C99] text-white shadow-sm'
@@ -1634,6 +1728,24 @@ export const ClientPortalPage: React.FC = () => {
                 ))}
               </div>
 
+              {transferFeedback && (
+                <div
+                  role={transferFeedback.type === 'error' ? 'alert' : 'status'}
+                  className={`p-3.5 rounded-xl border text-xs sm:text-sm flex items-start gap-2.5 max-w-xl ${
+                    transferFeedback.type === 'ok'
+                      ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-800 dark:text-emerald-200'
+                      : 'bg-[#921B2D]/10 border-[#921B2D]/30 text-[#921B2D] dark:text-[#FF8C9C]'
+                  }`}
+                >
+                  {transferFeedback.type === 'ok' ? (
+                    <Check className="w-4 h-4 shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <span>{transferFeedback.text}</span>
+                </div>
+              )}
+
               <form onSubmit={handleTransferSubmit} className="space-y-4 max-w-xl">
                 <div>
                   <label className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1.5">
@@ -1642,7 +1754,8 @@ export const ClientPortalPage: React.FC = () => {
                   <select
                     value={fromAcc}
                     onChange={(e) => setFromAcc(e.target.value)}
-                    className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white"
+                    disabled={Boolean(profile.transfersBlocked) || transferSubmitting}
+                    className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white disabled:opacity-60"
                   >
                     {accounts.map((acc) => (
                       <option key={acc.id} value={acc.id}>
@@ -1652,7 +1765,80 @@ export const ClientPortalPage: React.FC = () => {
                   </select>
                 </div>
 
-                {transferMode === 'internal' ? (
+                {transferMode === 'bank_user' ? (
+                  <div className="space-y-2.5">
+                    <label className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4]">
+                      Recipient BlueOcean Account (@username or email)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={recipientIdentifier}
+                        onChange={(e) => {
+                          setRecipientIdentifier(e.target.value);
+                          setVerifiedRecipient(null);
+                          setLookupError(null);
+                        }}
+                        placeholder="e.g. john.doe4821 or recipient@email.com"
+                        disabled={Boolean(profile.transfersBlocked) || transferSubmitting}
+                        required
+                        className="flex-1 h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white disabled:opacity-60"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleVerifyRecipient}
+                        disabled={
+                          lookupLoading ||
+                          Boolean(profile.transfersBlocked) ||
+                          recipientIdentifier.trim().length < 3
+                        }
+                        className="px-4 h-11 rounded-xl border border-[#0A5C99]/30 bg-[#0A5C99]/10 hover:bg-[#0A5C99]/18 dark:bg-[#0A5C99]/25 dark:hover:bg-[#0A5C99]/35 text-[#0A5C99] dark:text-[#78C7F6] text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                      >
+                        {lookupLoading ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5" />
+                        )}
+                        <span>Verify</span>
+                      </button>
+                    </div>
+
+                    {verifiedRecipient && (
+                      <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-3 text-xs">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-300 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-[#0A1D37] dark:text-white truncate">
+                              {verifiedRecipient.displayName}
+                            </div>
+                            <div className="font-mono text-emerald-700 dark:text-emerald-300">
+                              @{verifiedRecipient.username} ·{' '}
+                              {verifiedRecipient.accountType === 'business'
+                                ? 'Business Account'
+                                : 'Personal Account'}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="font-semibold text-emerald-700 dark:text-emerald-300 shrink-0">
+                          Verified
+                        </span>
+                      </div>
+                    )}
+
+                    {lookupError && (
+                      <div className="text-xs text-[#921B2D] dark:text-[#FF8C9C] flex items-center gap-1.5">
+                        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        <span>{lookupError}</span>
+                      </div>
+                    )}
+
+                    {!hasServerSession && (
+                      <div className="text-xs text-amber-700 dark:text-amber-300">
+                        Note: You are in Quick Demo Preview. Sign in with a registered BlueOcean account to transfer live to another customer in the bank database.
+                      </div>
+                    )}
+                  </div>
+                ) : transferMode === 'internal' ? (
                   <div>
                     <label className="block text-xs font-medium text-[#3C5370] dark:text-[#BDD0E4] mb-1.5">
                       {t.portal.toDestination}
@@ -1660,7 +1846,8 @@ export const ClientPortalPage: React.FC = () => {
                     <select
                       value={toAcc}
                       onChange={(e) => setToAcc(e.target.value)}
-                      className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white"
+                      disabled={Boolean(profile.transfersBlocked) || transferSubmitting}
+                      className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white disabled:opacity-60"
                     >
                       {accounts.map((acc) => (
                         <option key={acc.id} value={acc.id}>
@@ -1683,8 +1870,9 @@ export const ClientPortalPage: React.FC = () => {
                           ? 'Beneficiary Name / Routing & Account'
                           : 'Biller Name (e.g. Con Edison, IRS, Amex)'
                       }
+                      disabled={Boolean(profile.transfersBlocked) || transferSubmitting}
                       required
-                      className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white"
+                      className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white disabled:opacity-60"
                     />
                   </div>
                 )}
@@ -1696,12 +1884,13 @@ export const ClientPortalPage: React.FC = () => {
                     </label>
                     <input
                       type="number"
-                      min="1"
+                      min="0.01"
                       step="0.01"
                       value={transferAmount}
                       onChange={(e) => setTransferAmount(e.target.value)}
+                      disabled={Boolean(profile.transfersBlocked) || transferSubmitting}
                       required
-                      className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 font-mono tabular-nums text-sm text-[#0A1D37] dark:text-white"
+                      className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 font-mono tabular-nums text-sm text-[#0A1D37] dark:text-white disabled:opacity-60"
                     />
                   </div>
                   <div>
@@ -1712,17 +1901,36 @@ export const ClientPortalPage: React.FC = () => {
                       type="text"
                       value={transferMemo}
                       onChange={(e) => setTransferMemo(e.target.value)}
-                      placeholder="Q4 Liquidity Rebalance"
-                      className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white"
+                      placeholder={
+                        transferMode === 'bank_user'
+                          ? 'Invoice #402 / Family Support'
+                          : 'Q4 Liquidity Rebalance'
+                      }
+                      disabled={Boolean(profile.transfersBlocked) || transferSubmitting}
+                      className="w-full h-11 px-3.5 rounded-xl bg-white/85 dark:bg-[#061830]/75 border border-[#0A2342]/14 dark:border-white/15 text-sm text-[#0A1D37] dark:text-white disabled:opacity-60"
                     />
                   </div>
                 </div>
 
+                {transferMode === 'bank_user' && (
+                  <p className="text-xs text-[#5C6F87] dark:text-[#96AFCB]">
+                    Funds are automatically debited from your selected account and credited immediately to the recipient&apos;s BlueOcean balance.
+                  </p>
+                )}
+
                 <button
                   type="submit"
-                  className="px-6 h-12 rounded-xl bg-[#921B2D] hover:bg-[#A82236] text-white text-sm font-medium transition-colors shadow-lg cursor-pointer"
+                  disabled={Boolean(profile.transfersBlocked) || transferSubmitting}
+                  className="px-6 h-12 rounded-xl bg-[#921B2D] hover:bg-[#A82236] disabled:opacity-50 text-white text-sm font-medium transition-colors shadow-lg inline-flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  {t.portal.submitTransfer}
+                  {transferSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                  <span>
+                    {profile.transfersBlocked
+                      ? 'Transfers Blocked'
+                      : transferMode === 'bank_user'
+                        ? 'Send Instant Transfer'
+                        : t.portal.submitTransfer}
+                  </span>
                 </button>
               </form>
             </GlassCard>

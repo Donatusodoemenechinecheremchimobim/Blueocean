@@ -66,6 +66,8 @@ export interface ClientProfile {
   accountType?: 'personal' | 'business';
   businessName?: string;
   emailVerified?: boolean;
+  transfersBlocked?: boolean;
+  transferBlockReason?: string;
   tier: string;
   memberSince: string;
 }
@@ -84,6 +86,8 @@ export interface ServerAuthUser {
   balance?: number;
   savingsBalance?: number;
   accountStatus?: 'active' | 'under_review' | 'frozen';
+  transfersBlocked?: boolean;
+  transferBlockReason?: string;
   createdAt: string;
 }
 
@@ -118,6 +122,28 @@ export interface ResendVerificationResult {
   error?: string;
   emailDelivery?: 'sent' | 'smtp_not_configured' | 'smtp_error';
   verificationCodePreview?: string;
+}
+
+export interface BankRecipientInfo {
+  username: string;
+  displayName: string;
+  accountType: 'personal' | 'business';
+  businessName?: string;
+}
+
+export interface RecipientLookupResult {
+  ok: boolean;
+  recipient?: BankRecipientInfo;
+  error?: string;
+}
+
+export interface TransferExecutionResult {
+  ok: boolean;
+  error?: string;
+  message?: string;
+  reference?: string;
+  recipientName?: string;
+  recipientUsername?: string;
 }
 
 export interface ActiveSubscription {
@@ -167,14 +193,16 @@ interface BankingContextValue extends PersistedBankingState {
   resendVerificationEmail: () => Promise<ResendVerificationResult>;
   refreshSessionProfile: () => Promise<void>;
   signOut: () => void;
+  lookupBankRecipient: (identifier: string) => Promise<RecipientLookupResult>;
   executeTransfer: (params: {
     fromAccountId: string;
     toAccountId?: string;
+    recipientIdentifier?: string;
     externalRecipient?: string;
     amount: number;
     memo: string;
-    mode: 'internal' | 'wire' | 'bill';
-  }) => { ok: boolean; error?: string };
+    mode: 'bank_user' | 'internal' | 'wire' | 'bill';
+  }) => Promise<TransferExecutionResult>;
   toggleCardSetting: (cardId: string, key: 'frozen' | 'contactless' | 'international') => void;
   updateCardLimit: (cardId: string, limit: number) => void;
   issueVirtualCard: (params: {
@@ -553,6 +581,8 @@ function mapServerUserToProfile(user: ServerAuthUser): ClientProfile {
     accountType: user.accountType,
     businessName: user.businessName,
     emailVerified: user.emailVerified,
+    transfersBlocked: Boolean(user.transfersBlocked),
+    transferBlockReason: user.transferBlockReason ?? '',
     tier:
       user.accountType === 'business'
         ? user.businessName
@@ -889,23 +919,163 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setState((prev) => ({ ...prev, isAuthenticated: false }));
   }, [authToken]);
 
+  const lookupBankRecipient = useCallback(
+    async (identifier: string): Promise<RecipientLookupResult> => {
+      const cleaned = identifier.trim();
+      if (cleaned.length < 3) {
+        return { ok: false, error: 'Enter a BlueOcean username or email address.' };
+      }
+      if (!authToken) {
+        return {
+          ok: false,
+          error: 'Sign in with a registered BlueOcean account to verify another bank customer.',
+        };
+      }
+      try {
+        const res = await fetch(`/api/account/lookup?q=${encodeURIComponent(cleaned)}`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          found?: boolean;
+          recipient?: BankRecipientInfo;
+          error?: string;
+        };
+        if (!res.ok || !data.found || !data.recipient) {
+          return {
+            ok: false,
+            error: data.error || 'No BlueOcean account found with that username or email.',
+          };
+        }
+        return { ok: true, recipient: data.recipient };
+      } catch {
+        return { ok: false, error: 'Unable to look up recipient right now. Please try again.' };
+      }
+    },
+    [authToken]
+  );
+
   const executeTransfer = useCallback(
-    (params: {
+    async (params: {
       fromAccountId: string;
       toAccountId?: string;
+      recipientIdentifier?: string;
       externalRecipient?: string;
       amount: number;
       memo: string;
-      mode: 'internal' | 'wire' | 'bill';
-    }): { ok: boolean; error?: string } => {
+      mode: 'bank_user' | 'internal' | 'wire' | 'bill';
+    }): Promise<TransferExecutionResult> => {
       const amount = Number(params.amount);
       if (!Number.isFinite(amount) || amount <= 0) {
-        return { ok: false, error: 'invalid' };
+        return { ok: false, error: 'invalid', message: 'Enter a valid transfer amount greater than $0.' };
+      }
+
+      // Live registered user: execute atomically on server (enforces balance & admin transfer blocks)
+      if (authToken) {
+        const fromBucket = params.fromAccountId === 'acc-savings' ? 'savings' : 'checking';
+        const toBucket = params.toAccountId === 'acc-savings' ? 'savings' : 'checking';
+        const description =
+          params.mode === 'internal'
+            ? `Internal Transfer${params.memo.trim() ? ` — ${params.memo.trim()}` : ''}`
+            : params.mode === 'bank_user'
+              ? params.memo.trim()
+              : `${params.externalRecipient?.trim() || (params.mode === 'bill' ? 'Bill Payment' : 'Wire / ACH')}${
+                  params.memo.trim() ? ` — ${params.memo.trim()}` : ''
+                }`;
+
+        try {
+          const response = await fetch('/api/account/transfer', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              fromBucket,
+              toBucket,
+              mode: params.mode,
+              recipientIdentifier: params.recipientIdentifier?.trim(),
+              amount,
+              memo: params.memo.trim(),
+              description,
+            }),
+          });
+
+          const data = (await response.json().catch(() => ({}))) as {
+            ok?: boolean;
+            error?: string;
+            code?: string;
+            reference?: string;
+            recipientName?: string;
+            recipientUsername?: string;
+            user?: ServerAuthUser;
+            transactions?: ServerTransactionRow[];
+          };
+
+          if (response.status === 403 && data.code === 'transfers_blocked') {
+            setState((prev) => ({
+              ...prev,
+              profile: data.user
+                ? mapServerUserToProfile(data.user)
+                : {
+                    ...prev.profile,
+                    transfersBlocked: true,
+                    transferBlockReason: data.error || prev.profile.transferBlockReason,
+                  },
+            }));
+            return {
+              ok: false,
+              error: 'transfers_blocked',
+              message:
+                data.error ||
+                'Outbound transfers are currently blocked on your account. Please contact BlueOcean Support.',
+            };
+          }
+
+          if (!response.ok || !data.user) {
+            return {
+              ok: false,
+              error: 'server_error',
+              message: data.error || 'Transfer could not be completed. Please try again.',
+            };
+          }
+
+          setState((prev) => ({
+            ...prev,
+            profile: mapServerUserToProfile(data.user!),
+            accounts: buildAccountsFromServerUser(data.user!),
+            transactions: Array.isArray(data.transactions)
+              ? mapServerTransactions(data.transactions)
+              : prev.transactions,
+          }));
+
+          return {
+            ok: true,
+            reference: data.reference,
+            recipientName: data.recipientName,
+            recipientUsername: data.recipientUsername,
+          };
+        } catch {
+          return {
+            ok: false,
+            error: 'network',
+            message: 'Unable to reach the BlueOcean transfer service right now.',
+          };
+        }
+      }
+
+      // Quick Demo Preview mode (non-database local simulation)
+      if (params.mode === 'bank_user') {
+        return {
+          ok: false,
+          error: 'demo_only',
+          message:
+            'Sign in with a registered BlueOcean account to transfer directly to another customer in the database.',
+        };
       }
 
       const source = state.accounts.find((a) => a.id === params.fromAccountId);
       if (!source || source.balance < amount) {
-        return { ok: false, error: 'insufficient' };
+        return { ok: false, error: 'insufficient', message: 'Insufficient balance in the selected account.' };
       }
 
       const today = new Date().toISOString().slice(0, 10);
@@ -970,46 +1140,7 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       });
 
-      if (authToken) {
-        const fromBucket = params.fromAccountId === 'acc-savings' ? 'savings' : 'checking';
-        const toBucket = params.toAccountId === 'acc-savings' ? 'savings' : 'checking';
-        const description =
-          params.mode === 'internal'
-            ? `Internal Transfer${params.memo.trim() ? ` — ${params.memo.trim()}` : ''}`
-            : `${params.externalRecipient?.trim() || (params.mode === 'bill' ? 'Bill Payment' : 'Wire / ACH')}${
-                params.memo.trim() ? ` — ${params.memo.trim()}` : ''
-              }`;
-
-        fetch('/api/account/transfer', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${authToken}`,
-          },
-          body: JSON.stringify({
-            fromBucket,
-            toBucket,
-            mode: params.mode,
-            amount,
-            description,
-          }),
-        })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((data: { user?: ServerAuthUser; transactions?: ServerTransactionRow[] } | null) => {
-            if (data?.user) {
-              setState((prev) => ({
-                ...prev,
-                accounts: buildAccountsFromServerUser(data.user!),
-                transactions: Array.isArray(data.transactions)
-                  ? mapServerTransactions(data.transactions)
-                  : prev.transactions,
-              }));
-            }
-          })
-          .catch(() => {});
-      }
-
-      return { ok: true };
+      return { ok: true, reference: refNum };
     },
     [state.accounts, authToken]
   );
@@ -1445,6 +1576,7 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       resendVerificationEmail,
       refreshSessionProfile,
       signOut,
+      lookupBankRecipient,
       executeTransfer,
       toggleCardSetting,
       updateCardLimit,
@@ -1472,6 +1604,7 @@ export const BankingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       resendVerificationEmail,
       refreshSessionProfile,
       signOut,
+      lookupBankRecipient,
       executeTransfer,
       toggleCardSetting,
       updateCardLimit,
